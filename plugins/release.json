@@ -10,11 +10,11 @@
     "licenses/lora-LICENSE": "948aed765160f7b974105606c21994715a171f89fca48e57bf1e0a23aca0bef1",
     "licenses/marked-LICENSE.md": "8e3a3f82f59a60958f56ca08f445647c32a4733dc7ca6c2c46f6eb898471ab9c",
     "licenses/mermaid-LICENSE": "ec9fb67dcb25eccc416ed56e1aab819222c805a2a4bfe4cb19e7556bf2ffde80",
-    "licenses/npm-notices.txt": "64f66b3c1732ba5675bd0f57206db242518f5e5135f554d3566dfb490c3a6470",
+    "licenses/npm-notices.txt": "5adff76276899a83d0497930181fc9034ff144f7e5a7e76c278f2155fbb21a8b",
     "mcp.json": "13fdc13ff9e7892ada887b5605cd603bae78b0e2b78bdb903d5ba380dd27ea61",
     "plugin.json": "b528cae029228926db5c948d8ca56f0126baf9f265f1b8b1d22dbe1e6b4cf395",
-    "server.mjs": "8862454de747ff5d636f8a1362d1cfb5f7404bca6a2e3dbee33fc2d89660fb55",
+    "server.mjs": "3f7bc289926b6674d55f2e7866d1bfd2607521eeae32f49ae246fd2b382eed56",
     "session.mjs": "2979fc890d9cf4fd9f662d3a12b6032f0f98f8bb66e58e5241bdb5cbe47a2ae9",
-    "viewer.html": "9452cc28cda164403ca5eb5bbb96d7e57e9f6e47c8530453196989be474253eb"
+    "viewer.html": "d38b95f874da6c05dee4581b236aab193a132922b63c64a8ec4ed7d89170b11a"
   }
 }
