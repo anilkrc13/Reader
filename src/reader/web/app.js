@@ -2592,8 +2592,13 @@ $("disk-reload").onclick = async () => {
 $("disk-keep").onclick = hideDiskBar;
 
 /* ==========================================================================
-   6a. Pinned folders
+   6a. Pinned folders and files
    ======================================================================== */
+
+/* A pin is {name, path} for a folder, which browses there, or
+   {name, path, type: "file"}, which opens the file. Pins saved before files
+   could be pinned have no type and stay folders. */
+const isFilePin = (p) => p.type === "file";
 
 const FOLDER_SVG =
   '<svg class="fi" viewBox="0 0 16 16"><path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h2.9l1.4 1.7h5.7A1.2 1.2 0 0 1 14.2 6v6a1.2 1.2 0 0 1-1.2 1.2H3A1.2 1.2 0 0 1 1.8 12z"/></svg>';
@@ -2619,20 +2624,25 @@ function drawPinned() {
   el.pinned.innerHTML = "";
   if (!items.length) {
     el.pinned.innerHTML =
-      '<li class="sec-empty">Browse to a folder, then press + to keep it here.</li>';
+      '<li class="sec-empty">Press + to keep the folder you are browsing here, or drag a file or folder in.</li>';
     return;
   }
   items.forEach((p, i) => {
     const li = document.createElement("li");
     li.dataset.index = String(i);
     const b = document.createElement("button");
-    b.className = "row" + (state.root === p.path ? " current" : "");
+    const file = isFilePin(p);
+    b.className = "row" + (!file && state.root === p.path ? " current" : "");
     b.dataset.path = p.path;
-    b.dataset.type = "dir";
+    b.dataset.type = file ? "file" : "dir";
     b.draggable = true;
     b.title = p.path + " — drag to reorder";
-    b.innerHTML = FOLDER_SVG + '<span class="nm"></span>';
+    b.innerHTML = file
+      ? iconFor(p.path) + '<span class="nm"></span><span class="sub"></span>'
+      : FOLDER_SVG + '<span class="nm"></span>';
     b.querySelector(".nm").textContent = p.name;
+    /* the folder it lives in, as recents show it, to tell same-named files apart */
+    if (file) b.querySelector(".sub").textContent = prettyName(p.path.split("/").slice(0, -1).join("/") || "/");
     const x = document.createElement("button");
     x.className = "rowact";
     x.dataset.unpin = p.path;
@@ -2642,13 +2652,21 @@ function drawPinned() {
     li.append(b, x);
     el.pinned.appendChild(li);
   });
+  markActive();
 }
 
-/* ---- drag: reorder pins, or drop a folder from the tree to pin it ------- */
+/* ---- drag: reorder pins, or drop a file or folder from the tree to pin it */
 
 const DIR_MIME = "application/x-reader-dir";
 const FILE_MIME = "application/x-reader-file";
 let dragPinFrom = null;
+
+/* What a drag from the tree would pin: {path, type}, or null. Types can be
+   read during dragover; the path only on drop. */
+const pinDragKind = (ev) => {
+  const types = [...ev.dataTransfer.types];
+  return types.includes(DIR_MIME) ? "dir" : types.includes(FILE_MIME) ? "file" : null;
+};
 
 el.pinned.addEventListener("dragstart", (ev) => {
   const row = ev.target.closest(".row[data-path]");
@@ -2679,9 +2697,10 @@ function pinDropIndex(ev) {
 }
 
 el.pinnedSec.addEventListener("dragover", (ev) => {
-  const external = [...ev.dataTransfer.types].includes(DIR_MIME);
+  const external = pinDragKind(ev);
   if (dragPinFrom === null && !external) return;
   ev.preventDefault();
+  ev.stopPropagation();
   ev.dataTransfer.dropEffect = dragPinFrom !== null ? "move" : "copy";
   clearPinDropMarks();
   if (dragPinFrom !== null) {
@@ -2701,9 +2720,11 @@ el.pinnedSec.addEventListener("dragleave", (ev) => {
   }
 });
 el.pinnedSec.addEventListener("drop", (ev) => {
-  const external = ev.dataTransfer.getData(DIR_MIME);
+  const kind = pinDragKind(ev);
+  const external = kind && ev.dataTransfer.getData(kind === "dir" ? DIR_MIME : FILE_MIME);
   if (dragPinFrom === null && !external) return;
   ev.preventDefault();
+  ev.stopPropagation();
   let idx = pinDropIndex(ev);
   const list = (S.pinned || []).slice();
   if (dragPinFrom !== null) {
@@ -2715,8 +2736,7 @@ el.pinnedSec.addEventListener("drop", (ev) => {
     const path = external;
     if (list.some((q) => q.path === path)) { toast("Already pinned"); }
     else {
-      list.splice(Math.max(0, Math.min(idx, list.length)), 0,
-                  {name: prettyName(path), path});
+      list.splice(Math.max(0, Math.min(idx, list.length)), 0, makePin(path, kind));
       S.pinned = list;
       toast("Pinned " + prettyName(path));
     }
@@ -2728,26 +2748,35 @@ el.pinnedSec.addEventListener("drop", (ev) => {
   drawPinned();
 });
 
-function pinFolder(path, name) {
+function makePin(path, kind, name) {
+  const pin = {name: name || prettyName(path), path};
+  if (kind === "file") pin.type = "file";
+  return pin;
+}
+
+function pinPath(path, kind, name) {
   const list = S.pinned || [];
   if (list.some((p) => p.path === path)) { toast("Already pinned"); return; }
-  list.push({name: name || prettyName(path), path});
+  list.push(makePin(path, kind, name));
   S.pinned = list;
   savePrefs();
   drawPinned();
   toast("Pinned " + (name || prettyName(path)));
 }
 
+function unpinPath(path) {
+  S.pinned = (S.pinned || []).filter((p) => p.path !== path);
+  savePrefs();
+  drawPinned();
+}
+
 el.pinned.addEventListener("click", (ev) => {
   const x = ev.target.closest("[data-unpin]");
-  if (x) {
-    S.pinned = (S.pinned || []).filter((p) => p.path !== x.dataset.unpin);
-    savePrefs();
-    drawPinned();
-    return;
-  }
+  if (x) { unpinPath(x.dataset.unpin); return; }
   const b = ev.target.closest(".row");
-  if (b) setRoot(b.dataset.path);
+  if (!b) return;
+  if (b.dataset.type === "file") openFromPanel(b.dataset.path);
+  else setRoot(b.dataset.path);
 });
 el.pinnedToggle.onclick = () => { S.pinnedOpen = !S.pinnedOpen; savePrefs(); drawPinned(); };
 $("btn-pin").onclick = () => {
@@ -2756,7 +2785,7 @@ $("btn-pin").onclick = () => {
     toast(prettyName(state.root) + " is already pinned — drag any folder here, or use a folder's ⋯ menu");
     return;
   }
-  pinFolder(state.root, prettyName(state.root));
+  pinPath(state.root, "dir");
 };
 
 /* ==========================================================================
@@ -2942,7 +2971,7 @@ function openRowMenu(anchor, path, kind) {
   if (isDir) {
     add(ICONS.folder, "Browse from here", () => setRoot(path));
     add('<svg viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>', "Pin this folder",
-        () => pinFolder(path, prettyName(path)));
+        () => pinPath(path, "dir"));
     sep();
     add(ICONS.pencil, "Rename…", () => openRenamer(path, kind));
     /* no delete for folders — too much can disappear in one click */
@@ -2963,6 +2992,10 @@ function openRowMenu(anchor, path, kind) {
     sep();
     // A link's menu copies the link; a file's, where it lives.
     add(ICONS.copy, "Copy Path", () => copyPath(path));
+    const pinned = (S.pinned || []).some((p) => p.path === path);
+    add('<svg viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>',
+        pinned ? "Unpin this file" : "Pin this file",
+        () => pinned ? unpinPath(path) : pinPath(path, "file"));
     sep();
     add(ICONS.pencil, "Rename…", () => openRenamer(path, kind));
     sep();
@@ -3315,7 +3348,7 @@ async function doRename() {
       : {path: np, name: np.split("/").pop(), dir: np.split("/").slice(0, -1).join("/") || "/"};
   });
   S.pinned = (S.pinned || []).map((pin) =>
-    moved(pin.path) === pin.path ? pin : {name: prettyName(moved(pin.path)), path: moved(pin.path)});
+    moved(pin.path) === pin.path ? pin : {...pin, name: prettyName(moved(pin.path)), path: moved(pin.path)});
   state.expanded = new Set([...state.expanded].map(moved));
 
   if (state.root && moved(state.root) !== state.root) {
@@ -3368,6 +3401,8 @@ async function moveFileToFolder(path, targetDir, {quiet = false, throwOnError = 
       : {path: np, name: np.split("/").pop(),
          dir: np.split("/").slice(0, -1).join("/") || "/"};
   });
+  S.pinned = (S.pinned || []).map((pin) =>
+    pin.path === from ? {...pin, name: prettyName(to), path: to} : pin);
   if (S.lastFile === from) S.lastFile = to;
   state.trail = state.trail.map((entry) => {
     const np = moved(entry.path);
@@ -3386,6 +3421,7 @@ async function moveFileToFolder(path, targetDir, {quiet = false, throwOnError = 
   state.children.clear();
   savePrefs();
   drawRecents();
+  drawPinned();
   await drawTree();
   markActive();
   if (!quiet) toast(`${prettyName(from)} moved to ${prettyName(targetDir)}`);
@@ -3503,7 +3539,7 @@ async function drawTree() {
 
 function markActive() {
   const p = state.file && state.file.path;
-  document.querySelectorAll("#tree .row, #recentlist .row").forEach((r) => {
+  document.querySelectorAll("#tree .row, #recentlist .row, #pinnedlist .row").forEach((r) => {
     r.classList.toggle("active", !!p && r.dataset.path === p && r.dataset.type !== "dir");
   });
 }
@@ -4282,7 +4318,7 @@ $("btn-reset-pins").onclick = () => {
   S.pinned = defaultPins.slice(0, 3);
   savePrefs();
   drawPinned();
-  toast("Pinned folders restored");
+  toast("Default pins restored");
 };
 $("btn-clear-recents").onclick = () => {
   S.recents = [];

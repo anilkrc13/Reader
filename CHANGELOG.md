@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Files can now be pinned alongside folders. Use **Pin this file** in a file's
+  ⋯ menu, or drag the file onto Pinned. Clicking a pinned file opens it, even
+  outside the folder being browsed. Pins follow a file that is moved or renamed.
+  Existing folder pins are unchanged.
+
 - Task checkboxes align with wrapped text in lists with paragraphs. Bullet
   and number markers remain visible. Local controls also work for those lists.
 
