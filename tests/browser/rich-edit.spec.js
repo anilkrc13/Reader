@@ -251,6 +251,8 @@ test("an empty document can be written from scratch", async ({page}) => {
   await page.keyboard.type("Body text.");
   await commit(page);
   expect(await source(page)).toBe("# Title\n\nBody text.\n");
+  // An H1 typed as the first block is shown as the document's title.
+  await expect(page.locator("#preview > h1")).toHaveClass(/doc-heading/);
 });
 
 test("every block survives a DOM round trip unchanged in meaning", async ({page}) => {

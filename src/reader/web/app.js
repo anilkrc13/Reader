@@ -1557,6 +1557,12 @@ function richCommit() {
 /* What a matched edit still owes the rest of the page: heading ids and folds,
    the outline, scroll-sync anchors and the word count. */
 function richAfterChange(text) {
+  /* The title follows the page: an H1 typed as the first block becomes it,
+     and one that stops being first or stops being an H1 is a heading again. */
+  el.preview.querySelectorAll("h1.doc-heading").forEach((h) => h.classList.remove("doc-heading"));
+  const first = [...el.preview.children].find((n) => !n.classList.contains("frontmatter") &&
+    !n.classList.contains(BLANK_LINE_CLASS) && !richBlankBlock(n));
+  if (first && first.tagName === "H1") first.classList.add("doc-heading");
   const seen = new Set();
   el.preview.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((h) => { h.id = slugify(h.textContent, seen); });
   mountFolds();
