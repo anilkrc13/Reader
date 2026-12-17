@@ -62,7 +62,7 @@ async function resetWorkspace() {
     "# Beta\n\nDeep result body\n", "utf8");
   await fs.writeFile(path.join(workspace, "gamma.md"), "# Gamma\n\nThird document\n", "utf8");
   await fs.symlink(outside, path.join(workspace, "escape"));
-  await fs.writeFile(path.join(stateDir, "preferences.json"), "{}", "utf8");
+  await fs.writeFile(path.join(stateDir, "preferences.json"), JSON.stringify({markdownSource: true}), "utf8");
 }
 
 async function invoke(page, name, input = {}) {
@@ -493,11 +493,15 @@ test("searches, opens a deep result, and navigates back and forward", async ({pa
   expect(result.state.activeDocument.path).toBe(beta);
   expect(result.state.renderedText).toContain("Deep result body");
   const activePath = async () => (await invoke(page, "reader_get_state", {})).activeDocument.path;
-  await page.locator("#previewpane").click({position: {x: 400, y: 12}});
+  await page.locator("#previewpane").focus();
   await page.keyboard.press("Meta+ArrowLeft");
   await expect.poll(activePath).toBe(alpha);
   await page.keyboard.press("Meta+ArrowRight");
   await expect.poll(activePath).toBe(beta);
+  // With the caret in the editable page, ⌘← is start of line, as in any editor.
+  await page.locator("#preview p").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  expect(await activePath()).toBe(beta);
   // In the editor ⌘← stays start of line.
   await page.locator(".seg[data-mode=edit]").click();
   await page.locator("#editor").focus();

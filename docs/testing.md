@@ -25,6 +25,12 @@ tool belongs to the open page and disappears when that page is closed, which is
 what makes the suite deterministic. The regression cases the suite is built
 from are listed in [`testing-regression-cases.md`](testing-regression-cases.md).
 
+[`tests/browser/rich-edit.spec.js`](../tests/browser/rich-edit.spec.js) covers editing on the page:
+an edit changes only its own block's bytes, locked blocks stay locked, shortcuts and
+formatting serialize to Markdown, undo, tasks, an empty document, a round trip of
+every block type, and the markdown source editor setting. The WebMCP suite turns
+that setting on, so it keeps covering the source editor.
+
 The browser suite also checks document search after Files focus and in Edit mode,
 file search as a separate command, native-command routing to the active comparison
 pane, outline navigation through folds and two-page reading, and save status during

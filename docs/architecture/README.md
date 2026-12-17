@@ -23,6 +23,17 @@ text and reports its outcome. Late saves cannot change another document’s labe
 Live remains a separate disk-watch indicator. None of these controls adds write grants.
 The embedded viewer retains its read-only status and its own toolbar controls.
 
+A writable Markdown document is edited in the rendered preview itself
+(`src/reader/web/app.js`, "Rich editing"). The source text stays the document
+of record. Each top-level block on the page is stamped with the source span of
+the Markdown token that produced it. Typing marks the touched blocks, and a
+commit rebuilds the source: untouched blocks keep their original bytes, and
+only touched blocks are serialized from the page. Code, diagrams, tables, raw
+HTML, front matter and rules are locked. If the page cannot be matched to the
+source (a carriage-return file, for example), the page stays read-only and the
+optional markdown source editor remains the way to edit. Saves go through the
+same save path as the editor.
+
 The backend owns installed-font enumeration in `src/reader/fonts.py`
 (`font_catalog`). Its OS-independent version-1 contract identifies the catalog as
 `backend-machine`, includes platform and availability, and requires separate
