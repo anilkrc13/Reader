@@ -1943,6 +1943,8 @@ function richFormat(kind) {
       return quote ? richExec("outdent") : richExec("formatBlock", "<blockquote>");
     }
     case "indent": return richIndentItem();
+    case "ul": return richSetListType("UL");
+    case "ol": return richSetListType("OL");
     case "outdent": return richOutdentItem();
     default:
       if (/^h[1-6]$/.test(kind)) return richExec("formatBlock", "<" + kind + ">");
@@ -1972,6 +1974,28 @@ function richShortcut(ev) {
     head.setStart(block, 0);
     head.setEnd(node, sel.anchorOffset);
     const before = head.toString().replace(/\u00a0/g, " ");
+    /* At the start of a list item, "- " or "1. " switches that list level
+       between bullets and numbers. */
+    const item = block.closest("li");
+    const kind = /^[-*+] $/.test(before) ? "UL" : /^1[.)] $/.test(before) ? "OL" : null;
+    if (item && kind) {
+      /* The item's own first line switches its level; a plain line inside an
+         item (one whose bullet was just removed) becomes an item itself. */
+      let own = block === item;
+      if (!own && block.tagName === "P" && block.parentElement === item) {
+        const lead = document.createRange();
+        lead.setStart(item, 0);
+        lead.setEndBefore(block);
+        own = !lead.toString().trim() &&
+          ![...lead.cloneContents().children].some((c) => c.tagName !== "INPUT");
+      }
+      sel.removeAllRanges();
+      sel.addRange(head);
+      richExec("delete");
+      if (own) richSetListType(kind);
+      else richParagraphToItem(block, kind);
+      return;
+    }
     const onTop = block.parentElement === el.preview || block.parentElement.tagName === "BLOCKQUOTE";
     if (!onTop || !/^(P|DIV)$/.test(block.tagName)) return;
     let command = null, value = null, m;
@@ -2062,7 +2086,7 @@ el.preview.addEventListener("keydown", (ev) => {
      sub-list's business. */
   if (before.cloneContents().querySelector("ul,ol")) return;
   ev.preventDefault();
-  richOutdentItem();
+  richUnmarkItem();
 });
 
 el.preview.addEventListener("keydown", (ev) => {
@@ -2080,24 +2104,75 @@ el.preview.addEventListener("keydown", (ev) => {
    inside its parent. A nested item moves up one level, keeping the items
    after it as its own sub-items. A top-level item leaves the list and becomes
    a plain line, splitting the list around it. */
+/* The caret's own text node and offset. Moving list items moves those nodes
+   without remaking them, so this puts the caret back exactly; a count of
+   characters could not tell the end of one item from the start of the next. */
+function richKeepCaret() {
+  const sel = window.getSelection();
+  const node = sel && sel.rangeCount ? sel.anchorNode : null;
+  const offset = node ? sel.anchorOffset : 0;
+  const at = richCaretOffset();
+  return () => {
+    if (node && node.isConnected && el.preview.contains(node)) {
+      const r = document.createRange();
+      r.setStart(node, Math.min(offset, node.nodeType === 3 ? node.data.length : node.childNodes.length));
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    } else if (at !== null) richPlaceCaret(at);
+  };
+}
+
 function richMoveItem(change) {
   const li = richCaretItem();
   if (!li) return;
-  const at = richCaretOffset();
+  const restore = richKeepCaret();
   const top = richTop(li);
   if (top) top.dataset.rd = "1";
   change(li);
   el.preview.querySelectorAll(":scope > :not([data-rb])").forEach((n) => { n.dataset.rd = "1"; });
   hideFmtBar();
-  if (at !== null) richPlaceCaret(at);
-  rich.pending = true;
+  restore();
   richSchedule();
 }
 
+/* Take an item out of its list where it stands: the items before it stay a
+   list, its own words become a paragraph (its sub-lists come with it), and the
+   items after it become a list of their own. Under a parent item this leaves a
+   plain line inside that item, at the same depth. */
+function richUnwrapItem(li) {
+  const list = li.parentElement;
+  const tail = document.createElement(list.tagName);
+  for (let n = li.nextElementSibling; n; n = li.nextElementSibling) tail.appendChild(n);
+  const box = li.querySelector(":scope > input[type=checkbox]");
+  if (box) box.remove();
+  const blocks = [];
+  let para = null;
+  for (const n of [...li.childNodes]) {
+    if (n.nodeType === 1 && RICH_BLOCK_TAGS.has(n.tagName)) { para = null; blocks.push(n); continue; }
+    if (n.nodeType === 3 && !n.data.trim() && !para) continue;
+    if (!para) { para = document.createElement("p"); blocks.push(para); }
+    para.appendChild(n);
+  }
+  if (!blocks.length) blocks.push(Object.assign(document.createElement("p"), {innerHTML: "<br>"}));
+  list.after(...blocks, ...(tail.children.length ? [tail] : []));
+  li.remove();
+  if (!list.children.length) list.remove();
+}
+
+/* Backspace at the start of an item: its bullet or number goes, and it stays
+   where it is, as with deleting "- " in the markdown. */
+function richUnmarkItem() {
+  richMoveItem(richUnwrapItem);
+}
+
+/* Shift-Tab and the outdent button: a nested item moves up one level, keeping
+   the items after it as its own sub-items. A top-level item leaves the list. */
 function richOutdentItem() {
   richMoveItem((li) => {
     const list = li.parentElement;
     const parentItem = list.parentElement.closest("li");
+    if (!parentItem || list.parentElement !== parentItem) return richUnwrapItem(li);
     const after = [];
     for (let n = li.nextElementSibling; n; n = n.nextElementSibling) after.push(n);
     if (after.length) {
@@ -2105,28 +2180,51 @@ function richOutdentItem() {
       after.forEach((n) => rest.appendChild(n));
       li.appendChild(rest);
     }
-    if (parentItem && list.parentElement === parentItem) {
-      parentItem.after(li);
-    } else {
-      /* Leave the list: the item's own blocks, or its words as a paragraph. */
-      const tail = document.createElement(list.tagName);
-      for (let n = li.nextElementSibling; n; n = li.nextElementSibling) tail.appendChild(n);
-      const box = li.querySelector(":scope > input[type=checkbox]");
-      if (box) box.remove();
-      const blocks = [];
-      let para = null;
-      for (const n of [...li.childNodes]) {
-        const block = n.nodeType === 1 && RICH_BLOCK_TAGS.has(n.tagName);
-        if (block) { para = null; blocks.push(n); continue; }
-        if (n.nodeType === 3 && !n.data.trim() && !para) continue;
-        if (!para) { para = document.createElement("p"); blocks.push(para); }
-        para.appendChild(n);
-      }
-      if (!blocks.length) blocks.push(Object.assign(document.createElement("p"), {innerHTML: "<br>"}));
-      list.after(...blocks, ...(tail.children.length ? [tail] : []));
-      li.remove();
-    }
+    parentItem.after(li);
     if (!list.children.length) list.remove();
+  });
+}
+
+/* "- " or "1. " typed at the start of a plain line inside an item makes that
+   line an item at the same depth, joining a neighbouring list of that kind. */
+function richParagraphToItem(p, tag) {
+  const restore = richKeepCaret();
+  const top = richTop(p);
+  if (top) top.dataset.rd = "1";
+  const li = document.createElement("li");
+  while (p.firstChild) li.appendChild(p.firstChild);
+  const prev = p.previousElementSibling, next = p.nextElementSibling;
+  let list;
+  if (prev && prev.tagName === tag) {
+    list = prev;
+    list.appendChild(li);
+    p.remove();
+  } else {
+    list = document.createElement(tag);
+    list.appendChild(li);
+    p.replaceWith(list);
+  }
+  if (next && next.tagName === tag && next !== list) {
+    while (next.firstChild) list.appendChild(next.firstChild);
+    next.remove();
+  }
+  hideFmtBar();
+  restore();
+  richSchedule();
+}
+
+/* Make the list level holding the caret bulleted (UL) or numbered (OL). Each
+   level has its own type, so bullets can sit under a numbered step. */
+function richSetListType(tag) {
+  richMoveItem((li) => {
+    const list = li.parentElement;
+    if (list.tagName === tag) return;
+    const next = document.createElement(tag);
+    for (const {name, value} of list.attributes) {
+      if (name !== "start" || tag === "OL") next.setAttribute(name, value);
+    }
+    while (list.firstChild) next.appendChild(list.firstChild);
+    list.replaceWith(next);
   });
 }
 
@@ -6769,6 +6867,9 @@ function showFmtBar() {
       outdent.disabled = false;
       outdent.title = top ? "Remove bullet" : "Outdent list item";
       outdent.setAttribute("aria-label", outdent.title);
+      const ordered = li.parentElement.tagName === "OL";
+      el.fmtbar.querySelector('[data-fmt="ul"]').setAttribute("aria-pressed", String(!ordered));
+      el.fmtbar.querySelector('[data-fmt="ol"]').setAttribute("aria-pressed", String(ordered));
     }
   } else {
   el.fmtbar.dataset.target = "preview";
@@ -6821,12 +6922,13 @@ el.fmtbar.addEventListener("click", (ev) => {
     if (v === "body") applyBlockInEditor(0);
     else if (/^h[1-6]$/.test(v)) applyBlockInEditor(Number(v.slice(1)));
     else if (v === "blockquote") applyBlockquoteInEditor();
-    else if (v === "indent" || v === "outdent") return;  // not in editor
+    else if (["indent", "outdent", "ul", "ol"].includes(v)) return;  // not in editor
     else applyInlineInEditor(v);
   } else {
     if (v === "body") applyBlock(0);
     else if (/^h[1-6]$/.test(v)) applyBlock(Number(v.slice(1)));
     else if (v === "blockquote") applyBlockquote();
+    else if (v === "ul" || v === "ol") return;   // rich editing only
     else if (v === "indent") applyIndent(1);
     else if (v === "outdent") applyIndent(-1);
     else applyInline(v);

@@ -146,6 +146,8 @@ test.beforeEach(async ({context, page}) => {
   await fs.writeFile(path.join(workspace, "doc.md"), DOC, "utf8");
   await fs.writeFile(path.join(workspace, "corpus.md"), CORPUS, "utf8");
   await fs.writeFile(path.join(workspace, "empty.md"), "", "utf8");
+  await fs.writeFile(path.join(workspace, "steps.md"),
+    "1. Step one\n   1. sub a\n   2. sub b\n2. Step two\n", "utf8");
   await fs.writeFile(path.join(workspace, "title.md"),
     "- X & Y Calibration\n\n- In Settings, choose a camera.\n- Capture a picture.\n", "utf8");
   await fs.writeFile(path.join(workspace, "bullets.md"),
@@ -316,18 +318,18 @@ test("the markdown source editor comes back as a setting", async ({page}) => {
   await expect(page.locator("#preview")).toHaveAttribute("contenteditable", "true");
 });
 
-test("Backspace at the start of a bullet removes the bullet, one level at a time", async ({page}) => {
+test("Backspace at the start of a bullet removes the bullet where it stands", async ({page}) => {
   await open(page, "bullets.md");
-  // A nested item moves up a level first.
+  // A nested item loses its bullet and stays at its depth, as a line of its parent.
   await caretAtStart(page, "#preview li li");
   await page.keyboard.press("Backspace");
   await commit(page);
-  expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n- Plain item\n- Nested item\n\nEnd.\n");
+  expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n\n- Plain item\n\n  Nested item\n\nEnd.\n");
   // A top-level item becomes a plain line, keeping its own formatting.
   await caretAtStart(page, "#preview li h1");
   await page.keyboard.press("Backspace");
   await commit(page);
-  expect(await source(page)).toBe("Intro.\n\n# X & Y Calibration\n\n- Plain item\n- Nested item\n\nEnd.\n");
+  expect(await source(page)).toBe("Intro.\n\n# X & Y Calibration\n\n- Plain item\n\n  Nested item\n\nEnd.\n");
 });
 
 test("the selection bar's outdent removes a top-level bullet", async ({page}) => {
@@ -376,4 +378,51 @@ test("Tab only moves list items, never a heading beside a list", async ({page}) 
   await page.keyboard.press("Tab");
   await commit(page);
   expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n  - Plain item\n    - Nested item\n\nEnd.\n");
+});
+
+test("sub-items under a numbered step can be bullets", async ({page}) => {
+  await open(page, "steps.md");
+  // From the selection bar.
+  await page.evaluate(() => {
+    const li = document.querySelector("#preview li li");
+    document.getElementById("preview").focus();
+    const r = document.createRange();
+    r.selectNodeContents(li);
+    getSelection().removeAllRanges();
+    getSelection().addRange(r);
+  });
+  await page.locator('#fmtbar [data-fmt="ul"]').click();
+  await commit(page);
+  expect(await source(page)).toBe("1. Step one\n   - sub a\n   - sub b\n2. Step two\n");
+  // And by typing "1. " at the start of an item, which numbers that level again.
+  await caretAtStart(page, "#preview li li");
+  await page.keyboard.type("1. ");
+  await commit(page);
+  expect(await source(page)).toBe("1. Step one\n   1. sub a\n   2. sub b\n2. Step two\n");
+  await caretAtStart(page, "#preview li li:nth-child(2)");
+  await page.keyboard.type("- ");
+  await commit(page);
+  expect(await source(page)).toBe("1. Step one\n   - sub a\n   - sub b\n2. Step two\n");
+});
+
+test("Backspace then typing a dash turns a numbered sub-item into a bullet", async ({page}) => {
+  await open(page, "steps.md");
+  await caretAtStart(page, "#preview li li:nth-child(2)");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type("- ");
+  await commit(page);
+  expect(await source(page)).toBe("1. Step one\n   1. sub a\n   - sub b\n2. Step two\n");
+  await caretAtStart(page, "#preview li li");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type("- ");
+  await commit(page);
+  expect(await source(page)).toBe("1. Step one\n   - sub a\n   - sub b\n2. Step two\n");
+});
+
+test("Shift-Tab moves a nested item up one level", async ({page}) => {
+  await open(page, "bullets.md");
+  await caretAtStart(page, "#preview li li");
+  await page.keyboard.press("Shift+Tab");
+  await commit(page);
+  expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n- Plain item\n- Nested item\n\nEnd.\n");
 });
