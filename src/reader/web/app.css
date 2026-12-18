@@ -1444,3 +1444,5 @@ html[data-mdsource=off][data-doc=md] .view-controls > .segmented[aria-label="Vie
 #preview[contenteditable=true] a[href]{cursor:pointer}
 #preview[contenteditable=true]:not(:has(> :not(.md-blank-lines)))::before{
   content:"Start writing…";color:var(--text-3);pointer-events:none}
+#fmtbar:not([data-target=rich]) .fmt-rich{display:none}
+#fmtbar .fmt-rich[aria-pressed=true]{color:var(--accent)}
