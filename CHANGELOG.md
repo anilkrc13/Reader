@@ -1,6 +1,10 @@
 # Changelog
 
+All notable changes to Reader. Versions follow [semantic versioning](https://semver.org).
+
 ## Unreleased
+
+## 2.8.0
 
 - A link to a section of a long document now always reaches its heading.
   Before, it could stop short if a font, image or page change arrived mid-scroll.
@@ -31,10 +35,6 @@
   adapter uses AppKit; other platforms report unavailable until supported.
   Embedded choices are checked for local rendering and preserve saved fallbacks.
   The MCP backend requires Python 3; Lora remains the sole bundled default.
-
-All notable changes to Reader. Versions follow [semantic versioning](https://semver.org).
-
-## Unreleased
 
 ## 2.7.0
 

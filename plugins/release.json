@@ -1,5 +1,5 @@
 {
-  "version": "2.7.0",
+  "version": "2.8.0",
   "repository_url": "https://github.com/anilkrc13/Reader",
   "files": {
     "LICENSE": "1179a4eaecb6ba8817429dadf9aab62006187a5297e9be315bd329e94b2d0776",
@@ -12,9 +12,9 @@
     "licenses/mermaid-LICENSE": "ec9fb67dcb25eccc416ed56e1aab819222c805a2a4bfe4cb19e7556bf2ffde80",
     "licenses/npm-notices.txt": "64f66b3c1732ba5675bd0f57206db242518f5e5135f554d3566dfb490c3a6470",
     "mcp.json": "13fdc13ff9e7892ada887b5605cd603bae78b0e2b78bdb903d5ba380dd27ea61",
-    "plugin.json": "b528cae029228926db5c948d8ca56f0126baf9f265f1b8b1d22dbe1e6b4cf395",
-    "server.mjs": "8862454de747ff5d636f8a1362d1cfb5f7404bca6a2e3dbee33fc2d89660fb55",
+    "plugin.json": "544c8d1da884f4be19030c9fed26de1892e2abe5a98348f73a311d71c51b2a91",
+    "server.mjs": "59312b04456fd84cdb28a46fa8f382acfcf90737bced1b8f0115b85db346c84b",
     "session.mjs": "2979fc890d9cf4fd9f662d3a12b6032f0f98f8bb66e58e5241bdb5cbe47a2ae9",
-    "viewer.html": "0c36b98eec5cee2482534b573244a052c2bb4d604b48ba8315531eb48dfec06b"
+    "viewer.html": "793d3e7339cf0ce9559a6491c21553c5064f4fbdba18a85267f9e4f092d30605"
   }
 }
