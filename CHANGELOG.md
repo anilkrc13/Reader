@@ -1,6 +1,25 @@
 # Changelog
 
+All notable changes to Reader. Versions follow [semantic versioning](https://semver.org).
+
 ## Unreleased
+
+## 2.8.0
+
+- A link to a section of a long document now always reaches its heading.
+  Before, it could stop short if a font, image or page change arrived mid-scroll.
+
+- Markdown documents are now edited right on the rendered page, with
+  formatting shown as you type. Only the blocks you change are rewritten as
+  Markdown; everything else keeps its exact bytes. Code blocks, diagrams,
+  tables, raw HTML and front matter stay locked on the page. The raw markdown
+  editor and its Preview/Edit switch are now off by default, behind
+  *Settings → Editor → Markdown source editor*.
+
+- Files can now be pinned alongside folders. Use **Pin this file** in a file's
+  ⋯ menu, or drag the file onto Pinned. Clicking a pinned file opens it, even
+  outside the folder being browsed. Pins follow a file that is moved or renamed.
+  Existing folder pins are unchanged.
 
 - Task checkboxes align with wrapped text in lists with paragraphs. Bullet
   and number markers remain visible. Local controls also work for those lists.
@@ -16,10 +35,6 @@
   adapter uses AppKit; other platforms report unavailable until supported.
   Embedded choices are checked for local rendering and preserve saved fallbacks.
   The MCP backend requires Python 3; Lora remains the sole bundled default.
-
-All notable changes to Reader. Versions follow [semantic versioning](https://semver.org).
-
-## Unreleased
 
 ## 2.7.0
 

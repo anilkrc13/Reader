@@ -62,7 +62,7 @@ async function resetWorkspace() {
     "# Beta\n\nDeep result body\n", "utf8");
   await fs.writeFile(path.join(workspace, "gamma.md"), "# Gamma\n\nThird document\n", "utf8");
   await fs.symlink(outside, path.join(workspace, "escape"));
-  await fs.writeFile(path.join(stateDir, "preferences.json"), "{}", "utf8");
+  await fs.writeFile(path.join(stateDir, "preferences.json"), JSON.stringify({markdownSource: true}), "utf8");
 }
 
 async function invoke(page, name, input = {}) {
@@ -493,11 +493,15 @@ test("searches, opens a deep result, and navigates back and forward", async ({pa
   expect(result.state.activeDocument.path).toBe(beta);
   expect(result.state.renderedText).toContain("Deep result body");
   const activePath = async () => (await invoke(page, "reader_get_state", {})).activeDocument.path;
-  await page.locator("#previewpane").click({position: {x: 400, y: 12}});
+  await page.locator("#previewpane").focus();
   await page.keyboard.press("Meta+ArrowLeft");
   await expect.poll(activePath).toBe(alpha);
   await page.keyboard.press("Meta+ArrowRight");
   await expect.poll(activePath).toBe(beta);
+  // With the caret in the editable page, ⌘← is start of line, as in any editor.
+  await page.locator("#preview p").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  expect(await activePath()).toBe(beta);
   // In the editor ⌘← stays start of line.
   await page.locator(".seg[data-mode=edit]").click();
   await page.locator("#editor").focus();
@@ -738,26 +742,26 @@ test("splits a tab into two documents: the panel opens into the active pane, nev
      tabs and windows only in the app. Copy Path is a file's Copy Link. */
   await row(gamma).click({button: "right"});
   const items = page.locator("#ctxmenu .menu-item");
-  await expect(items).toHaveText(["Open", "Open to the Side", "Copy Path", "Rename…", "Move to Trash…"]);
+  await expect(items).toHaveText(["Open", "Open to the Side", "Copy Path", "Pin this file", "Rename…", "Move to Trash…"]);
   // One highlight, moved by the pointer and the arrow keys; none on opening.
   const current = () => page.evaluate(() => document.querySelector("#ctxmenu .menu-item.is-current")?.textContent ?? null);
   expect(await current()).toBeNull();
   await items.nth(2).hover();
   expect(await current()).toBe("Copy Path");
   await page.keyboard.press("ArrowDown");
-  expect(await current()).toBe("Rename…");
+  expect(await current()).toBe("Pin this file");
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
   expect(await current()).toBe("Open to the Side");
   // The pointer takes the highlight back from the keys, and only one item has it.
-  await items.nth(3).hover();
+  await items.nth(4).hover();
   expect(await current()).toBe("Rename…");
   await expect(page.locator("#ctxmenu .menu-item.is-current")).toHaveCount(1);
   // And it is visible: the current item is filled, the others are not.
   const fills = () => items.evaluateAll((n) => n.map((x) => getComputedStyle(x).backgroundColor));
   // The fill fades in, so wait for it to settle.
   await expect.poll(async () => (await fills()).map((c) => c !== "rgba(0, 0, 0, 0)"))
-    .toEqual([false, false, false, true, false]);
+    .toEqual([false, false, false, false, true, false]);
   await page.keyboard.press("Escape");
 
   // The side pane's ✕ returns the tab to one document.
@@ -861,7 +865,7 @@ test("tabs keep their own place: a new tab opens its folder empty, a restored ta
   // In the app the file panel's menu adds New Tab and New Window.
   await restored.locator(`#tree .row[data-path="${beta}"]`).click({button: "right"});
   await expect(restored.locator("#ctxmenu .menu-item")).toHaveText(
-    ["Open", "Open to the Side", "Open in New Tab", "Open in New Window", "Copy Path", "Rename…", "Move to Trash…"]);
+    ["Open", "Open to the Side", "Open in New Tab", "Open in New Window", "Copy Path", "Pin this file", "Rename…", "Move to Trash…"]);
   await restored.locator("#ctxmenu .menu-item", {hasText: "Open in New Window"}).click();
   await expect.poll(() => restored.evaluate(() => window.__posted.filter((m) => m.action === "openInNewWindow")))
     .toEqual([{action: "openInNewWindow", path: beta}]);
@@ -907,6 +911,24 @@ test("opens a link into another document at the section it names", async ({page}
   await page.getByRole("link", {name: "To S1"}).click();
   await expect.poll(async () => (await invoke(page, "reader_get_state", {})).activeDocument.path).toBe(target);
   await expect(page.locator("#previewpane h4", {hasText: "S1 section"})).toBeInViewport();
+});
+
+// A font finishing loading re-lays out the preview. If that lands while a
+// section jump is still scrolling, the jump must still reach its heading.
+// Chromium stops a smooth scroll on any scrollLeft write, even 0 over 0.
+test("reaches a section even when the preview re-lays out mid-scroll", async ({page}) => {
+  const target = path.join(workspace, "sections-relayout.md");
+  const filler = Array.from({length: 120}, (_, i) => `Filler paragraph ${i}.`).join("\n\n");
+  await fs.writeFile(target, `# Top\n\n${filler}\n\n<a id="case-s1"></a>\n#### S1 section\n\nBody.\n`);
+  await open(page, target);
+  const heading = page.locator("#previewpane h4", {hasText: "S1 section"});
+  await expect(heading).not.toBeInViewport();
+  await page.evaluate(async () => {
+    window.reader.jumpTo("case-s1");
+    await new Promise((done) => requestAnimationFrame(done));
+    document.fonts.dispatchEvent(new Event("loadingdone"));
+  });
+  await expect(heading).toBeInViewport();
 });
 
 test("keeps a link's section when it opens to the side, in a new tab or window, or from the app's menu", async ({page, context}) => {
@@ -964,6 +986,75 @@ test("keeps a link's section when it opens to the side, in a new tab or window, 
   await expect.poll(() => tab.evaluate(() => window.__posted.filter((m) => m.action === "openInNewTab")))
     .toEqual([{action: "openInNewTab", path: target, fragment: "case-s1"}]);
   await tab.close();
+});
+
+test("pins a file beside folders, opens it from Pinned, and keeps the pin through a move and a reload", async ({page}) => {
+  const alpha = path.join(workspace, "alpha.md");
+  const gamma = path.join(workspace, "gamma.md");
+  const deep = path.join(workspace, "deep");
+  const moved = path.join(workspace, "moved", "alpha.md");
+  const pins = page.locator("#pinnedlist .row");
+  const pinRow = (p) => page.locator(`#pinnedlist .row[data-path="${p}"]`);
+  const activePath = async () => (await state(page)).activeDocument?.path;
+  // Start from one saved folder pin with no type, as pins were saved before files could be pinned.
+  await fs.writeFile(path.join(stateDir, "preferences.json"),
+    JSON.stringify({pinned: [{name: "deep", path: deep}]}), "utf8");
+  await page.reload();
+  await expect(pins).toHaveCount(1);
+  await expect(pinRow(deep)).toHaveAttribute("data-type", "dir");
+
+  // A file's menu pins it; the row shows the file's icon, name and folder.
+  await page.locator(`#tree .row[data-path="${alpha}"]`).click({button: "right"});
+  await page.locator("#ctxmenu .menu-item", {hasText: "Pin this file"}).click();
+  await expect(pinRow(alpha)).toHaveAttribute("data-type", "file");
+  await expect(pinRow(alpha).locator(".nm")).toHaveText("alpha.md");
+  await expect(pinRow(alpha).locator(".sub")).toHaveText("workspace");
+  // Once pinned, the same menu offers to unpin it.
+  await page.locator(`#tree .row[data-path="${alpha}"]`).click({button: "right"});
+  await expect(page.locator("#ctxmenu .menu-item", {hasText: "Unpin this file"})).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Dragging a file from the tree onto Pinned pins it too.
+  // The tree's own dragstart fills one DataTransfer, which the drop then reads.
+  const dt = await page.evaluateHandle(() => new DataTransfer());
+  await page.locator(`#tree .row[data-path="${gamma}"]`).dispatchEvent("dragstart", {dataTransfer: dt});
+  await page.locator("#pinned .sec-head").dispatchEvent("dragover", {dataTransfer: dt});
+  await page.locator("#pinned .sec-head").dispatchEvent("drop", {dataTransfer: dt});
+  await expect(pinRow(gamma)).toHaveAttribute("data-type", "file");
+  await expect(pins).toHaveCount(3);
+
+  // Clicking a pinned file opens it, and marks it as the open document.
+  await pinRow(alpha).click();
+  await expect.poll(activePath).toBe(alpha);
+  await expect(pinRow(alpha)).toHaveClass(/active/);
+  // Moving the file carries its pin along.
+  await invoke(page, "reader_move_active_document", {targetDirectory: path.join(workspace, "moved")});
+  await expect(pinRow(moved)).toHaveAttribute("data-type", "file");
+  await expect(pinRow(alpha)).toHaveCount(0);
+
+  // A pinned folder still browses there rather than opening anything.
+  await pinRow(deep).click();
+  await expect(page.locator(`#tree .row[data-path="${path.join(deep, "known phrase beta.md")}"]`)).toBeVisible();
+  expect(await activePath()).toBe(moved);
+  // A pinned file outside the folder being browsed still opens.
+  await pinRow(gamma).click();
+  await expect.poll(activePath).toBe(gamma);
+
+  // Pins survive a reload, and the × removes a file pin. Saving is debounced,
+  // so wait until the shared preferences file holds the moved pin.
+  const savedPins = async () => JSON.parse(await fs.readFile(path.join(stateDir, "preferences.json"), "utf8")).pinned;
+  await expect.poll(savedPins).toEqual([
+    {name: "deep", path: deep},
+    {name: "alpha.md", path: moved, type: "file"},
+    {name: "gamma.md", path: gamma, type: "file"},
+  ]);
+  await page.reload();
+  await expect(pinRow(moved)).toHaveAttribute("data-type", "file");
+  await expect(pinRow(deep)).toHaveAttribute("data-type", "dir");
+  await pinRow(moved).hover();
+  await page.locator(`#pinnedlist [data-unpin="${moved}"]`).click();
+  await expect(pinRow(moved)).toHaveCount(0);
+  await expect(pins).toHaveCount(2);
 });
 
 test("round-trips a task and constrains file moves to the temporary workspace", async ({page}) => {

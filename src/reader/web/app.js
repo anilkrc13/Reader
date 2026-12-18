@@ -101,6 +101,9 @@ const DEFAULTS = {
   /* editor */
   editorFont: "mono", editorSize: 13.5, tabSize: 2,
   spellcheck: false, syncScroll: true, wordCount: true,
+  /* The markdown source editor, kept as a backup while rich editing settles in.
+     Off: a markdown document is only ever edited where it is read. */
+  markdownSource: false,
   /* files and watching */
   recentCount: 10, autoSave: true, autoRefresh: true, watchMs: 2000, watchToast: true,
   showAllDirs: false, showAllFiles: false, showHidden: false, glass: false,
@@ -666,7 +669,11 @@ function applySettings() {
   root.dataset.code = S.codeTheme;
   root.dataset.side = S.side;
   root.dataset.uiscale = S.uiScale;
+  root.dataset.mdsource = S.markdownSource ? "on" : "off";
+  if (richOnlyDocument() && S.mode !== "preview") S.mode = "preview";
+  const modeChanged = root.dataset.mode !== S.mode;
   root.dataset.mode = S.mode;
+  if (modeChanged && state.file && state.file.kind === "md") richStamp(el.editor.value);
   syncEditPreview();
   root.dataset.sidebar = S.hidden ? "hidden" : "shown";
   syncPanelButtons();
@@ -724,6 +731,7 @@ function applySettings() {
   st.setProperty("--sidebar-w", S.width + "px");
 
   el.editor.spellcheck = !!S.spellcheck && (!state.file || state.file.kind === "md");
+  el.preview.spellcheck = !!S.spellcheck;
   restartWatch();
   rerenderMermaid();
 }
@@ -1129,6 +1137,11 @@ async function renderMermaidBlocks(scope, generation) {
         USE_PROFILES: {svg: true, svgFilters: true},
       });
       if (!host.querySelector("svg")) throw new Error("Mermaid returned no SVG");
+      if (pre.dataset.rb !== undefined) {   // keep its place in rich editing
+        host.dataset.rb = pre.dataset.rb;
+        host.dataset.rbLock = "1";
+        host.contentEditable = "false";
+      }
       pre.replaceWith(host);
       if (typeof result.bindFunctions === "function") result.bindFunctions(host);
       polishMermaid(host.querySelector("svg"));
@@ -1283,7 +1296,996 @@ function frontMatterHtml(meta) {
     "</tbody></table>";
 }
 
+const PREVIEW_SANITIZE = {
+  ADD_ATTR: ["target", "rel", "align", "start", "colspan", "rowspan"],
+  FORBID_TAGS: ["style", "form", "iframe", "object", "embed"],
+  ALLOW_DATA_ATTR: false,
+};
+
+/* ==========================================================================
+   Rich editing -- type straight into the rendered document
+   ==========================================================================
+
+   A writable markdown document is edited where it is read. The preview is a
+   contenteditable surface, and the markdown file stays the document of record.
+
+   Every top-level block on screen is stamped with the source span of the
+   markdown token that produced it (data-rb). Typing marks the touched blocks
+   dirty (data-rd). A commit then rebuilds the source in order: an untouched
+   block keeps its original bytes, and only a touched block is converted back
+   to markdown from its DOM. So a diagram, a table, a code fence, front matter
+   and every paragraph the reader did not touch stay exactly as written.
+
+   Blocks Reader cannot turn back into markdown faithfully (code, diagrams,
+   tables, raw HTML, front matter, rules) are locked against editing. If the
+   rendered blocks cannot be matched to the source at all, the document stays
+   read-only here, and the markdown editor (Settings > Editor) still works. */
+
+const RICH_COMMIT_MS = 300;
+const RICH_EDITABLE = new Set(["paragraph", "heading", "list", "blockquote", "text"]);
+const rich = {units: null, timer: null, pending: false, counts: new Map()};
+
+/* How many top-level elements one token renders to, measured the same way
+   render() builds the page. Cached by source, since most tokens do not change
+   between renders. */
+function richTokenCount(tok) {
+  if (tok.type === "space" && !tok.blankLines) return 0;
+  const key = tok.type + "\u0000" + (tok.blankLines || 0) + "\u0000" + tok.raw;
+  if (rich.counts.has(key)) return rich.counts.get(key);
+  const list = [tok];
+  list.links = {};
+  let n;
+  try {
+    const t = document.createElement("template");
+    t.innerHTML = DOMPurify.sanitize(marked.parser(list), PREVIEW_SANITIZE);
+    n = t.content.children.length;
+  } catch (_) { n = -1; }
+  if (rich.counts.size > 4000) rich.counts.clear();
+  rich.counts.set(key, n);
+  return n;
+}
+
+const richOn = () => !!rich.units && el.preview.isContentEditable;
+const richFocused = () => richOn() && el.preview.contains(document.activeElement);
+
+/* An empty block the reader has just made (Enter on an empty line). It has no
+   source yet, so it is left out of the match until it holds something. */
+function richBlankBlock(node) {
+  return !node.dataset.rbLock && !node.classList.contains(BLANK_LINE_CLASS) &&
+    !node.textContent.trim() && !node.querySelector("img,hr,input,svg,table,pre");
+}
+
+function richLockControls() {
+  el.preview.querySelectorAll(".fold-toggle, .md-blank-lines, .mermaid-diagram")
+    .forEach((n) => { n.contentEditable = "false"; });
+}
+
+/* Match the page to `text`. `live` is a match after an edit, against a page
+   the reader has changed, rather than one render() has just built. Returns
+   whether every block found its source. */
+function richStamp(text, live = false) {
+  rich.units = null;
+  const can = !EMBEDDED && !!state.file && state.file.kind === "md" &&
+    documentIsWritable() && root.dataset.mode !== "edit";
+  if (!can) { el.preview.removeAttribute("contenteditable"); return false; }
+
+  const fm = splitFrontMatter(text);
+  if (!text.endsWith(fm.body)) return richRefuse();
+  const units = [];
+  if (fm.meta !== null) {
+    units.push({offset: 0, length: text.length - fm.body.length, type: "frontmatter",
+                count: frontMatterHtml(fm.meta) ? 1 : 0});
+  }
+  /* Tokens carry their source slices, but not reliably: marked drops some
+     (a link reference definition leaves no token) and Reader's own blank-line
+     handling gives a blank run to both the block before it and a space token.
+     So each block's slice is found in the source in turn, and the whitespace
+     between two blocks belongs to the space unit between them, or to a gap.
+     A block that is not in the source as written (marked rewrites carriage
+     returns, say) means offsets would not be the file's: nothing may be
+     written back then. */
+  const base = text.length - fm.body.length;
+  let cursor = 0, space = null;
+  const between = (to) => {
+    if (to <= cursor) return;
+    if (space) { space.offset = base + cursor; space.length = to - cursor; }
+    else units.push({offset: base + cursor, length: to - cursor, type: "gap", count: 0});
+  };
+  for (const tok of markdownTokens(fm.body)) {
+    const count = richTokenCount(tok);
+    if (count < 0) return richRefuse();
+    if (tok.type === "space") {
+      if (space) space.count += count;
+      else units.push(space = {offset: base + cursor, length: 0, type: "space", count});
+      continue;
+    }
+    const at = fm.body.indexOf(tok.raw, cursor);
+    if (at < 0) return richRefuse();
+    between(at);
+    space = null;
+    units.push({offset: base + at, length: tok.raw.length, type: tok.type, count});
+    cursor = at + tok.raw.length;
+  }
+  between(fm.body.length);
+
+  let kids = [...el.preview.children];
+  if (live) {
+    const blank = kids.filter(richBlankBlock);
+    blank.forEach((k) => { delete k.dataset.rb; });
+    kids = kids.filter((k) => !blank.includes(k));
+  }
+  const want = units.reduce((sum, u) => sum + u.count, 0);
+  if (want !== kids.length) return live ? false : richRefuse();
+
+  let k = 0;
+  units.forEach((u, i) => {
+    for (let n = 0; n < u.count; n++, k++) {
+      const node = kids[k];
+      node.dataset.rb = String(i);
+      delete node.dataset.rd;
+      if (RICH_EDITABLE.has(u.type)) {
+        node.removeAttribute("contenteditable");
+        delete node.dataset.rbLock;
+      } else {
+        node.contentEditable = "false";
+        node.dataset.rbLock = "1";
+      }
+    }
+  });
+  richLockControls();
+  rich.units = units;
+  el.preview.contentEditable = "true";
+  el.preview.spellcheck = !!S.spellcheck;
+  try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch (_) {}
+  return true;
+}
+
+function richRefuse() {
+  rich.units = null;
+  el.preview.removeAttribute("contenteditable");
+  return false;
+}
+
+/* The top-level block holding a node, or null outside the document. */
+function richTop(node) {
+  while (node && node.parentNode !== el.preview) node = node.parentNode;
+  return node && node.nodeType === Node.ELEMENT_NODE ? node : null;
+}
+
+function richMarkRange(range) {
+  if (!range) return;
+  const a = richTop(range.startContainer === el.preview
+    ? el.preview.childNodes[range.startOffset] || el.preview.lastChild : range.startContainer);
+  const b = richTop(range.endContainer === el.preview
+    ? el.preview.childNodes[Math.max(0, range.endOffset - 1)] : range.endContainer);
+  if (!a && !b) return;
+  let node = a || b;
+  const last = b || a;
+  for (;;) {
+    if (node.nodeType === Node.ELEMENT_NODE) node.dataset.rd = "1";
+    if (node === last || !node.nextSibling) break;
+    node = node.nextSibling;
+  }
+}
+
+function richMarkSelection() {
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount) richMarkRange(sel.getRangeAt(0));
+}
+
+function richSchedule() {
+  rich.pending = true;
+  clearTimeout(rich.timer);
+  rich.timer = setTimeout(richCommit, RICH_COMMIT_MS);
+}
+
+/* Rebuild the source from the page: untouched blocks verbatim, touched ones
+   serialized. Safe to call at any time; it does nothing without an edit. */
+function richCommit() {
+  clearTimeout(rich.timer);
+  rich.timer = null;
+  if (!rich.pending || !rich.units) return;
+  rich.pending = false;
+  const text = el.editor.value;
+  const units = rich.units;
+
+  const groups = new Map();
+  const lead = [];
+  let current = null;
+  for (const node of [...el.preview.childNodes]) {
+    if (node.nodeType === Node.TEXT_NODE) { if (!node.data.trim()) continue; }
+    else if (node.nodeType !== Node.ELEMENT_NODE) continue;
+    const idx = node.nodeType === Node.ELEMENT_NODE && node.dataset.rb !== undefined &&
+      units[Number(node.dataset.rb)] ? Number(node.dataset.rb) : null;
+    if (idx !== null && units[idx].type === "space") continue;   // blank lines keep their source
+    if (idx !== null && idx !== current) {
+      current = idx;
+      if (!groups.has(idx)) groups.set(idx, {nodes: [], dirty: false});
+    }
+    if (current === null) { lead.push(node); continue; }
+    const g = groups.get(current);
+    g.nodes.push(node);
+    if (idx === null || node.dataset.rd) g.dirty = true;
+  }
+  for (const g of groups.values()) if (g.nodes.length !== 1) g.dirty = true;
+
+  let out;
+  if (!groups.size) {
+    out = richSerialize(lead, {});
+    if (out) out += "\n";
+  } else {
+    if (lead.length) {
+      const first = groups.get(Math.min(...groups.keys()));
+      first.nodes.unshift(...lead);
+      first.dirty = true;
+    }
+    out = "";
+    let dropGap = false;
+    units.forEach((u, i) => {
+      const raw = text.slice(u.offset, u.offset + u.length);
+      if (!u.count || u.type === "space") {
+        if (!(dropGap && u.type === "space")) out += raw;
+        dropGap = false;
+        return;
+      }
+      const g = groups.get(i);
+      const md = !g ? "" : g.dirty ? richSerialize(g.nodes, {raw, units, text}) : null;
+      if (md === null) { out += raw; dropGap = false; return; }
+      if (!md) {                       // the block is gone: drop its gap too
+        dropGap = true;
+        if (!out && i === units.length - 1) out = "";
+        return;
+      }
+      dropGap = false;
+      out += md + (raw.match(/\s*$/) || [""])[0];
+    });
+  }
+
+  if (out === text) {
+    el.preview.querySelectorAll("[data-rd]").forEach((n) => { delete n.dataset.rd; });
+    return;
+  }
+  el.editor.value = out;
+  const dirty = out !== state.saved;
+  setDirty(dirty);
+  historyNoteTyping();
+  if (dirty) scheduleAutosave();
+  if (richStamp(out, true) && richSameShape(out)) richAfterChange(out);
+  else richRerender(out);
+}
+
+/* The block structure of a page: which blocks sit inside which lists, quotes
+   and items. Inline formatting is left out, so a page and a fresh render of
+   its own source compare equal unless a block is somewhere the file does not
+   put it. */
+const RICH_SHAPE_TAGS = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL", "LI",
+  "BLOCKQUOTE", "PRE", "TABLE", "HR"]);
+function richShape(root) {
+  const out = [];
+  const walk = (node, depth) => {
+    for (const child of node.children) {
+      if (child.classList.contains(BLANK_LINE_CLASS) || child.classList.contains("fold-toggle")) continue;
+      if (child.parentElement === el.preview && richBlankBlock(child)) continue;
+      let tag = child.tagName;
+      if (tag === "DIV" && child.classList.contains("mermaid-diagram")) tag = "PRE";
+      else if (tag === "DIV" && ![...child.children].some((c) => RICH_SHAPE_TAGS.has(c.tagName))) tag = "P";
+      if (RICH_SHAPE_TAGS.has(tag)) out.push(depth + tag);
+      if (tag !== "PRE" && tag !== "TABLE") walk(child, RICH_SHAPE_TAGS.has(tag) ? depth + 1 : depth);
+    }
+  };
+  walk(root, 0);
+  return out.join(" ");
+}
+
+/* Whether the page still shows what `text` renders to. When it does not (an
+   edit left a heading inside a list item the file no longer has, say), the
+   page is rendered again from the file, so the two never disagree. */
+function richSameShape(text) {
+  const fm = splitFrontMatter(text);
+  const t = document.createElement("template");
+  t.innerHTML = DOMPurify.sanitize((fm.meta !== null ? frontMatterHtml(fm.meta) : "") + marked.parse(fm.body),
+                                   PREVIEW_SANITIZE);
+  const holder = document.createElement("div");
+  holder.append(t.content);
+  return richShape(holder) === richShape(el.preview);
+}
+
+/* What a matched edit still owes the rest of the page: heading ids and folds,
+   the outline, scroll-sync anchors and the word count. */
+function richAfterChange(text) {
+  /* The title follows the page: an H1 typed as the first block becomes it,
+     and one that stops being first or stops being an H1 is a heading again. */
+  el.preview.querySelectorAll("h1.doc-heading").forEach((h) => h.classList.remove("doc-heading"));
+  const first = [...el.preview.children].find((n) => !n.classList.contains("frontmatter") &&
+    !n.classList.contains(BLANK_LINE_CLASS) && !richBlankBlock(n));
+  if (first && first.tagName === "H1") first.classList.add("doc-heading");
+  const seen = new Set();
+  el.preview.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((h) => { h.id = slugify(h.textContent, seen); });
+  mountFolds();
+  richLockControls();
+  const fm = splitFrontMatter(text);
+  state.lineAnchors = buildAnchors(fm.body, fm.lines);
+  invalidateSyncMaps();
+  refreshOutline();
+  const words = (text.replace(/`{3}[\s\S]*?`{3}/g, " ").match(/\S+/g) || []).length;
+  el.footnote.textContent = state.file ? `${words.toLocaleString()} words` : "";
+}
+
+/* The page no longer lines up with the source (a block turned into something
+   that renders as two, say), so render it again and put the caret back. */
+function richRerender(text) {
+  const at = richCaretOffset();
+  const focused = el.preview.contains(document.activeElement);
+  render(text);
+  if (focused) el.preview.focus({preventScroll: true});
+  if (at !== null) richPlaceCaret(at);
+}
+
+function richCaretOffset() {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  if (!el.preview.contains(r.startContainer)) return null;
+  const before = document.createRange();
+  before.setStart(el.preview, 0);
+  before.setEnd(r.startContainer, r.startOffset);
+  return before.toString().length;
+}
+
+function richPlaceCaret(offset) {
+  const walker = document.createTreeWalker(el.preview, NodeFilter.SHOW_TEXT);
+  let seen = 0, last = null;
+  for (let n; (n = walker.nextNode()); ) {
+    last = n;
+    if (seen + n.data.length >= offset) {
+      const sel = window.getSelection();
+      const r = document.createRange();
+      r.setStart(n, Math.max(0, offset - seen));
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      return;
+    }
+    seen += n.data.length;
+  }
+  if (last) {
+    const r = document.createRange();
+    r.setStart(last, last.data.length);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
+}
+
+/* --- DOM to markdown ---------------------------------------------------- */
+
+/* Characters that would be read as markup if written bare. Escaping is only
+   applied to blocks the reader edited, so untouched prose keeps its spelling. */
+function richEscapeText(s, lineStart) {
+  let out = s
+    .replace(/\u00a0/g, " ")
+    .replace(/\u200b/g, "")
+    .replace(/\\/g, "\\\\")
+    .replace(/([*`~[])/g, "\\$1")
+    .replace(/(^|[^\p{L}\p{N}])_|_(?=[^\p{L}\p{N}]|$)/gu, (m) => m.replace("_", "\\_"))
+    .replace(/<(?=[A-Za-z/!?])/g, "\\<")
+    .replace(/&(?=#?\w+;)/g, "\\&");
+  /* At the start of a line, these would begin a heading, quote or list. */
+  const fix = (line) => line
+    .replace(/^(\s*)(#|>)/, "$1\\$2")
+    .replace(/^(\s*)([-+])(?=\s|$|-+\s*$)/, "$1\\$2")
+    .replace(/^(\s*)(=+\s*)$/, "$1\\$2")
+    .replace(/^(\s*\d+)([.)])(?=\s|$)/, "$1\\$2");
+  return out.split("\n").map((line, i) => (i > 0 || lineStart ? fix(line) : line)).join("\n");
+}
+
+const RICH_BLOCK_TAGS = new Set(["P", "DIV", "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL",
+  "BLOCKQUOTE", "PRE", "HR", "TABLE", "FIGURE", "SECTION", "ARTICLE", "HEADER", "FOOTER"]);
+
+function richWrap(open, close, inner) {
+  const m = inner.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  if (!m[2]) return inner;
+  return m[1] + open + m[2] + close + m[3];
+}
+
+function richCode(text) {
+  const runs = text.match(/`+/g) || [];
+  const fence = "`".repeat(Math.max(0, ...runs.map((r) => r.length)) + 1);
+  const pad = /^`|`$/.test(text) || (/^ .* $/.test(text) && text.trim()) ? " " : "";
+  return fence + pad + text + pad + fence;
+}
+
+function richLinkTarget(href) {
+  return /[\s()<>]/.test(href) ? "<" + href.replace(/[<>]/g, encodeURIComponent) + ">" : href;
+}
+
+function richTitle(node) {
+  const t = node.getAttribute("title");
+  return t ? ' "' + t.replace(/"/g, '\\"') + '"' : "";
+}
+
+/* Inline content of an element, as markdown. `acc` carries what has been
+   written so far on this block, so escaping knows where a line begins. */
+function richInline(node, acc = {s: ""}, opts = {}) {
+  for (const child of node.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      let t = child.data;
+      if (opts.oneLine) t = t.replace(/\n/g, " ");
+      acc.s += richEscapeText(t, acc.s === "" || acc.s.endsWith("\n"));
+      continue;
+    }
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const tag = child.tagName;
+    if (child.classList.contains("fold-toggle") || tag === "BUTTON" || tag === "INPUT" ||
+        tag === "SCRIPT" || tag === "STYLE" || tag === "TEMPLATE") continue;
+    const sub = () => richInline(child, {s: ""}, opts).s;
+    switch (tag) {
+      case "BR": acc.s += opts.oneLine ? " " : "\\\n"; break;
+      case "STRONG": case "B": acc.s += richWrap("**", "**", sub()); break;
+      case "EM": case "I": acc.s += richWrap("*", "*", sub()); break;
+      case "DEL": case "S": case "STRIKE": acc.s += richWrap("~~", "~~", sub()); break;
+      case "U": case "INS": acc.s += richWrap("<u>", "</u>", sub()); break;
+      case "SUP": case "SUB": case "KBD": {
+        const t = tag.toLowerCase();
+        acc.s += richWrap(`<${t}>`, `</${t}>`, sub());
+        break;
+      }
+      case "CODE": acc.s += richCode(child.textContent.replace(/\u00a0/g, " ").replace(/\u200b/g, "")); break;
+      case "A": {
+        const href = child.dataset.mdHref ?? child.getAttribute("href") ?? "";
+        const label = sub();
+        if (!href) { acc.s += label; break; }
+        const plain = child.textContent;
+        if (!child.getAttribute("title") && plain === href) {
+          acc.s += /^(https?:\/\/|www\.)/i.test(href) ? plain : "<" + href + ">";
+          break;
+        }
+        if (!child.getAttribute("title") && "mailto:" + plain === href) { acc.s += plain; break; }
+        acc.s += "[" + (label || href) + "](" + richLinkTarget(href) + richTitle(child) + ")";
+        break;
+      }
+      case "IMG": {
+        const src = child.dataset.mdSrc ?? child.getAttribute("src") ?? "";
+        const alt = (child.getAttribute("alt") || "").replace(/([[\]\\])/g, "\\$1");
+        acc.s += "![" + alt + "](" + richLinkTarget(src) + richTitle(child) + ")";
+        break;
+      }
+      case "MARK":
+        if (child.classList.contains("find-hit")) richInline(child, acc, opts);
+        else acc.s += richWrap("<mark>", "</mark>", sub());
+        break;
+      default:
+        if (RICH_BLOCK_TAGS.has(tag) || tag === "LI") {
+          /* A block caught inside inline content (a paste, usually) is a line break. */
+          if (acc.s && !acc.s.endsWith("\n")) acc.s += opts.oneLine ? " " : "\n";
+          richInline(child, acc, opts);
+        } else richInline(child, acc, opts);
+    }
+  }
+  return acc;
+}
+
+/* A paragraph's inline markdown, with a trailing hard break (the caret's
+   placeholder <br>) and stray indentation removed. */
+function richParagraph(node) {
+  let s = richInline(node).s;
+  s = s.replace(/(\\\n)+$/, "").replace(/\s+$/, "");
+  return s.split("\n").map((l) => l.replace(/^[ \t]+/, "")).join("\n").replace(/^\n+/, "");
+}
+
+function richHeading(node) {
+  const level = Number(node.tagName.slice(1));
+  const s = richInline(node, {s: ""}, {oneLine: true}).s.trim();
+  return s ? "#".repeat(level) + " " + s : "";
+}
+
+function richIndent(text, first, rest) {
+  return text.split("\n").map((l, i) => (i === 0 ? first + l : l ? rest + l : l)).join("\n");
+}
+
+function richList(list, ctx) {
+  const ordered = list.tagName === "OL";
+  let n = Number(list.getAttribute("start")) || 1;
+  const bullet = ctx.bullet || "-";
+  const delim = ctx.delim || ".";
+  const items = [];
+  let loose = false;
+  for (const child of list.children) {
+    if (child.tagName === "UL" || child.tagName === "OL") {
+      /* WebKit's indent puts the new list straight inside the old one, not
+         inside an item. Markdown can only say that as a sub-list. */
+      const sub = richList(child, {bullet, delim});
+      if (!sub) continue;
+      if (items.length) items[items.length - 1].body += "\n" + sub;
+      else items.push({marker: "", body: sub, raw: true});
+      continue;
+    }
+    if (child.tagName !== "LI") continue;
+    const box = child.querySelector(":scope > input[type=checkbox]");
+    const kids = [...child.childNodes].filter((c) => c !== box);
+    const paras = kids.some((c) => c.nodeType === 1 && c.tagName === "P" && c.textContent.trim());
+    if (paras) loose = true;
+    const body = richBlocks(kids, {bullet, delim, tight: !paras});
+    const marker = ordered ? `${n}${delim}` : bullet;
+    n++;
+    if (!body.trim() && !box) continue;     // an empty item the caret just left
+    const task = box ? (box.checked ? "[x] " : "[ ] ") : "";
+    items.push({marker, body: task + body});
+  }
+  if (!items.length) return "";
+  return items.map((it) => {
+    if (it.raw) return it.body;
+    const pad = " ".repeat(it.marker.length + 1);
+    return richIndent(it.body, it.marker + " ", pad);
+  }).join(loose ? "\n\n" : "\n");
+}
+
+function richQuote(node, ctx) {
+  const inner = richBlocks([...node.childNodes], ctx);
+  if (!inner.trim()) return "";
+  return inner.split("\n").map((l) => (l ? "> " + l : ">")).join("\n");
+}
+
+function richPre(node) {
+  const code = node.querySelector("code");
+  const lang = ((code && code.className.match(/language-([\w+#.-]+)/)) || [])[1] || "";
+  const body = node.textContent.replace(/\u00a0/g, " ").replace(/\n$/, "");
+  const runs = body.match(/^`{3,}/gm) || [];
+  const fence = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
+  return fence + lang + "\n" + body + "\n" + fence;
+}
+
+function richTable(table) {
+  const rows = [...table.querySelectorAll("tr")].map((tr) =>
+    [...tr.children].map((c) => richInline(c, {s: ""}, {oneLine: true}).s.trim().replace(/\|/g, "\\|")));
+  if (!rows.length) return "";
+  const width = Math.max(...rows.map((r) => r.length));
+  const line = (r) => "| " + Array.from({length: width}, (_, i) => r[i] || "").join(" | ") + " |";
+  return [line(rows[0]), "|" + " --- |".repeat(width), ...rows.slice(1).map(line)].join("\n");
+}
+
+/* Block-level nodes, as markdown blocks. Consecutive inline nodes form one
+   paragraph. */
+function richBlocks(nodes, ctx) {
+  const out = [];
+  let inline = [];
+  const flush = () => {
+    if (!inline.length) return;
+    const holder = document.createElement("p");
+    inline.forEach((n) => holder.appendChild(n.cloneNode(true)));
+    const s = richParagraph(holder);
+    if (s) out.push(s);
+    inline = [];
+  };
+  for (const node of nodes) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (node.data.trim() || inline.length) inline.push(node);
+      continue;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+    /* A block Reader does not edit keeps its own source. */
+    if (node.dataset.rbLock && node.dataset.rb !== undefined && ctx.units) {
+      flush();
+      const u = ctx.units[Number(node.dataset.rb)];
+      if (u) out.push(ctx.text.slice(u.offset, u.offset + u.length).replace(/\s+$/, ""));
+      continue;
+    }
+    const tag = node.tagName;
+    if (node.classList.contains(BLANK_LINE_CLASS) || node.classList.contains("fold-toggle")) continue;
+    if (node.classList.contains("mermaid-diagram") && mermaidSources.has(node)) {
+      flush();
+      out.push("```mermaid\n" + mermaidSources.get(node).replace(/\n$/, "") + "\n```");
+      continue;
+    }
+    if (!RICH_BLOCK_TAGS.has(tag)) {
+      if (tag === "BR" && !inline.length) continue;
+      inline.push(node);
+      continue;
+    }
+    flush();
+    let s = "";
+    if (/^H[1-6]$/.test(tag)) s = richHeading(node);
+    else if (tag === "UL" || tag === "OL") s = richList(node, ctx);
+    else if (tag === "BLOCKQUOTE") s = richQuote(node, ctx);
+    else if (tag === "PRE") s = richPre(node);
+    else if (tag === "HR") s = "---";
+    else if (tag === "TABLE") s = richTable(node);
+    else if ([...node.children].some((c) => RICH_BLOCK_TAGS.has(c.tagName))) {
+      s = richBlocks([...node.childNodes], ctx);
+    } else s = richParagraph(node);
+    if (s) out.push(s);
+  }
+  flush();
+  return out.join(ctx.tight ? "\n" : "\n\n");
+}
+
+/* A group of top-level nodes that replaces one source block. The list marker
+   the author used is kept. */
+function richSerialize(nodes, {raw = "", units = null, text = ""}) {
+  const bullet = (raw.match(/^\s*([-*+])\s/m) || [])[1];
+  const delim = (raw.match(/^\s*\d+([.)])\s/m) || [])[1];
+  return richBlocks(nodes, {bullet, delim, units, text});
+}
+
+/* --- typing ------------------------------------------------------------- */
+
+/* Run an editing command on the selection, recording which blocks it touched. */
+function richExec(command, value = null) {
+  richMarkSelection();
+  document.execCommand(command, false, value);
+  richMarkSelection();
+  richSchedule();
+}
+
+function richFormat(kind) {
+  const sel = window.getSelection();
+  switch (kind) {
+    case "bold": return richExec("bold");
+    case "italic": return richExec("italic");
+    case "underline": return richExec("underline");
+    case "strike": return richExec("strikeThrough");
+    case "code": {
+      if (!sel || sel.isCollapsed) return;
+      const inCode = sel.anchorNode && sel.anchorNode.parentElement &&
+        sel.anchorNode.parentElement.closest("code");
+      if (inCode) {
+        const r = document.createRange();
+        r.selectNodeContents(inCode);
+        sel.removeAllRanges(); sel.addRange(r);
+        return richExec("insertText", inCode.textContent);
+      }
+      return richExec("insertHTML", "<code>" + escapeHtml(sel.toString()) + "</code>");
+    }
+    case "body": return richExec("formatBlock", "<p>");
+    case "blockquote": {
+      const quote = sel && sel.anchorNode && sel.anchorNode.parentElement &&
+        sel.anchorNode.parentElement.closest("blockquote");
+      return quote ? richExec("outdent") : richExec("formatBlock", "<blockquote>");
+    }
+    case "indent": return richIndentItem();
+    case "ul": return richSetListType("UL");
+    case "ol": return richSetListType("OL");
+    case "outdent": return richOutdentItem();
+    default:
+      if (/^h[1-6]$/.test(kind)) return richExec("formatBlock", "<" + kind + ">");
+  }
+}
+
+/* Markdown typed as markdown still works: "# " starts a heading, "- " a list,
+   "> " a quote, and **word**, *word*, `word` and ~~word~~ format as they close. */
+const RICH_INLINE_SHORTCUTS = [
+  {re: /\*\*([^*\s](?:[^*]*[^*\s])?)\*\*$/, tag: "strong", mark: 2},
+  {re: /(?:^|[^*\\])\*([^*\s](?:[^*]*[^*\s])?)\*$/, tag: "em", mark: 1},
+  {re: /`([^`]+)`$/, tag: "code", mark: 1},
+  {re: /~~([^~\s](?:[^~]*[^~\s])?)~~$/, tag: "del", mark: 2},
+];
+
+function richShortcut(ev) {
+  if (ev.inputType !== "insertText" || !ev.data) return;
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed) return;
+  const node = sel.anchorNode;
+  if (!node || node.nodeType !== Node.TEXT_NODE) return;
+  const block = node.parentElement.closest("p,div,li,h1,h2,h3,h4,h5,h6,blockquote");
+  if (!block || !el.preview.contains(block) || node.parentElement.closest("code,pre")) return;
+
+  if (ev.data === " ") {
+    const head = document.createRange();
+    head.setStart(block, 0);
+    head.setEnd(node, sel.anchorOffset);
+    const before = head.toString().replace(/\u00a0/g, " ");
+    /* At the start of a list item, "- " or "1. " switches that list level
+       between bullets and numbers. */
+    const item = block.closest("li");
+    const kind = /^[-*+] $/.test(before) ? "UL" : /^1[.)] $/.test(before) ? "OL" : null;
+    if (item && kind) {
+      /* The item's own first line switches its level; a plain line inside an
+         item (one whose bullet was just removed) becomes an item itself. */
+      let own = block === item;
+      if (!own && block.tagName === "P" && block.parentElement === item) {
+        const lead = document.createRange();
+        lead.setStart(item, 0);
+        lead.setEndBefore(block);
+        own = !lead.toString().trim() &&
+          ![...lead.cloneContents().children].some((c) => c.tagName !== "INPUT");
+      }
+      sel.removeAllRanges();
+      sel.addRange(head);
+      richExec("delete");
+      if (own) richSetListType(kind);
+      else richParagraphToItem(block, kind);
+      return;
+    }
+    const onTop = block.parentElement === el.preview || block.parentElement.tagName === "BLOCKQUOTE";
+    if (!onTop || !/^(P|DIV)$/.test(block.tagName)) return;
+    let command = null, value = null, m;
+    if ((m = /^(#{1,6}) $/.exec(before))) { command = "formatBlock"; value = "<h" + m[1].length + ">"; }
+    else if (/^[-*+] $/.test(before)) command = "insertUnorderedList";
+    else if (/^1[.)] $/.test(before)) command = "insertOrderedList";
+    else if (/^> $/.test(before)) { command = "formatBlock"; value = "<blockquote>"; }
+    if (!command) return;
+    sel.removeAllRanges();
+    sel.addRange(head);
+    richExec("delete");
+    richExec(command, value);
+    return;
+  }
+
+  if (!"*`~".includes(ev.data)) return;
+  const upto = node.data.slice(0, sel.anchorOffset);
+  for (const {re, tag, mark} of RICH_INLINE_SHORTCUTS) {
+    const m = re.exec(upto);
+    if (!m) continue;
+    const r = document.createRange();
+    r.setStart(node, sel.anchorOffset - m[1].length - 2 * mark);
+    r.setEnd(node, sel.anchorOffset);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    /* The zero-width space after it steps the caret out of the new element,
+       so what is typed next is plain again. The serializer drops it. */
+    richExec("insertHTML", `<${tag}>${escapeHtml(m[1])}</${tag}>\u200b`);
+    return;
+  }
+}
+
+el.preview.addEventListener("beforeinput", (ev) => {
+  if (!richOn()) return;
+  if (ev.inputType === "historyUndo" || ev.inputType === "historyRedo") {
+    ev.preventDefault();
+    richUndo(ev.inputType === "historyRedo" ? 1 : -1);
+    return;
+  }
+  const ranges = ev.getTargetRanges ? ev.getTargetRanges() : [];
+  if (ranges.length) ranges.forEach((r) => richMarkRange(r));
+  else richMarkSelection();
+});
+
+el.preview.addEventListener("input", (ev) => {
+  if (!richOn()) return;
+  richMarkSelection();
+  richSchedule();
+  richShortcut(ev);
+});
+
+el.preview.addEventListener("focusout", (ev) => {
+  if (el.preview.contains(ev.relatedTarget)) return;
+  if (rich.pending) richCommit();
+  else if (richOn() && !richSameShape(el.editor.value)) richRerender(el.editor.value);
+});
+
+el.preview.addEventListener("focusin", () => {
+  if (!richOn() || el.preview.firstChild) return;
+  el.preview.innerHTML = "<p><br></p>";
+  richPlaceCaret(0);
+});
+
+/* The list item holding the caret, or null. */
+function richCaretItem() {
+  const sel = window.getSelection();
+  const node = sel && sel.anchorNode;
+  if (!node) return null;
+  const li = (node.nodeType === 1 ? node : node.parentElement).closest("li");
+  return li && el.preview.contains(li) ? li : null;
+}
+
+/* Backspace at the very start of a list item takes its bullet away, as in any
+   word processor: a nested item moves up a level, and a top-level one becomes
+   a plain line. The browser alone does nothing there when the item opens with
+   a heading or a locked control such as a fold caret. */
+el.preview.addEventListener("keydown", (ev) => {
+  if (!richOn() || ev.key !== "Backspace" || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed) return;
+  const li = richCaretItem();
+  if (!li) return;
+  const before = document.createRange();
+  before.setStart(li, 0);
+  before.setEnd(sel.anchorNode, sel.anchorOffset);
+  if (before.toString().replace(/[\u200b\s]/g, "")) return;
+  /* Only the item's own first line: the start of a sub-list inside it is the
+     sub-list's business. */
+  if (before.cloneContents().querySelector("ul,ol")) return;
+  ev.preventDefault();
+  richUnmarkItem();
+});
+
+el.preview.addEventListener("keydown", (ev) => {
+  if (!richOn() || ev.key !== "Tab" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const sel = window.getSelection();
+  const li = sel && sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement).closest("li");
+  if (!li || !el.preview.contains(li)) return;
+  ev.preventDefault();
+  if (ev.shiftKey) richOutdentItem(); else richIndentItem();
+});
+
+/* Moving list items is done here rather than by the browser's indent and
+   outdent commands: those differ between WebKit and Chrome, can wrap a heading
+   next to a list into a quote, and leave an outdented sub-item as a loose line
+   inside its parent. A nested item moves up one level, keeping the items
+   after it as its own sub-items. A top-level item leaves the list and becomes
+   a plain line, splitting the list around it. */
+/* The caret's own text node and offset. Moving list items moves those nodes
+   without remaking them, so this puts the caret back exactly; a count of
+   characters could not tell the end of one item from the start of the next. */
+function richKeepCaret() {
+  const sel = window.getSelection();
+  const node = sel && sel.rangeCount ? sel.anchorNode : null;
+  const offset = node ? sel.anchorOffset : 0;
+  const at = richCaretOffset();
+  return () => {
+    if (node && node.isConnected && el.preview.contains(node)) {
+      const r = document.createRange();
+      r.setStart(node, Math.min(offset, node.nodeType === 3 ? node.data.length : node.childNodes.length));
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    } else if (at !== null) richPlaceCaret(at);
+  };
+}
+
+function richMoveItem(change) {
+  const li = richCaretItem();
+  if (!li) return;
+  const restore = richKeepCaret();
+  const top = richTop(li);
+  if (top) top.dataset.rd = "1";
+  change(li);
+  el.preview.querySelectorAll(":scope > :not([data-rb])").forEach((n) => { n.dataset.rd = "1"; });
+  hideFmtBar();
+  restore();
+  richSchedule();
+}
+
+/* Take an item out of its list where it stands: the items before it stay a
+   list, its own words become a paragraph (its sub-lists come with it), and the
+   items after it become a list of their own. Under a parent item this leaves a
+   plain line inside that item, at the same depth. */
+function richUnwrapItem(li) {
+  const list = li.parentElement;
+  const tail = document.createElement(list.tagName);
+  for (let n = li.nextElementSibling; n; n = li.nextElementSibling) tail.appendChild(n);
+  const box = li.querySelector(":scope > input[type=checkbox]");
+  if (box) box.remove();
+  const blocks = [];
+  let para = null;
+  for (const n of [...li.childNodes]) {
+    if (n.nodeType === 1 && RICH_BLOCK_TAGS.has(n.tagName)) { para = null; blocks.push(n); continue; }
+    if (n.nodeType === 3 && !n.data.trim() && !para) continue;
+    if (!para) { para = document.createElement("p"); blocks.push(para); }
+    para.appendChild(n);
+  }
+  if (!blocks.length) blocks.push(Object.assign(document.createElement("p"), {innerHTML: "<br>"}));
+  list.after(...blocks, ...(tail.children.length ? [tail] : []));
+  li.remove();
+  if (!list.children.length) list.remove();
+}
+
+/* Backspace at the start of an item: its bullet or number goes, and it stays
+   where it is, as with deleting "- " in the markdown. */
+function richUnmarkItem() {
+  richMoveItem(richUnwrapItem);
+}
+
+/* Shift-Tab and the outdent button: a nested item moves up one level, keeping
+   the items after it as its own sub-items. A top-level item leaves the list. */
+function richOutdentItem() {
+  richMoveItem((li) => {
+    const list = li.parentElement;
+    const parentItem = list.parentElement.closest("li");
+    if (!parentItem || list.parentElement !== parentItem) return richUnwrapItem(li);
+    const after = [];
+    for (let n = li.nextElementSibling; n; n = n.nextElementSibling) after.push(n);
+    if (after.length) {
+      const rest = document.createElement(list.tagName);
+      after.forEach((n) => rest.appendChild(n));
+      li.appendChild(rest);
+    }
+    parentItem.after(li);
+    if (!list.children.length) list.remove();
+  });
+}
+
+/* "- " or "1. " typed at the start of a plain line inside an item makes that
+   line an item at the same depth, joining a neighbouring list of that kind. */
+function richParagraphToItem(p, tag) {
+  const restore = richKeepCaret();
+  const top = richTop(p);
+  if (top) top.dataset.rd = "1";
+  const li = document.createElement("li");
+  while (p.firstChild) li.appendChild(p.firstChild);
+  const prev = p.previousElementSibling, next = p.nextElementSibling;
+  let list;
+  if (prev && prev.tagName === tag) {
+    list = prev;
+    list.appendChild(li);
+    p.remove();
+  } else {
+    list = document.createElement(tag);
+    list.appendChild(li);
+    p.replaceWith(list);
+  }
+  if (next && next.tagName === tag && next !== list) {
+    while (next.firstChild) list.appendChild(next.firstChild);
+    next.remove();
+  }
+  hideFmtBar();
+  restore();
+  richSchedule();
+}
+
+/* Make the list level holding the caret bulleted (UL) or numbered (OL). Each
+   level has its own type, so bullets can sit under a numbered step. */
+function richSetListType(tag) {
+  richMoveItem((li) => {
+    const list = li.parentElement;
+    if (list.tagName === tag) return;
+    const next = document.createElement(tag);
+    for (const {name, value} of list.attributes) {
+      if (name !== "start" || tag === "OL") next.setAttribute(name, value);
+    }
+    while (list.firstChild) next.appendChild(list.firstChild);
+    list.replaceWith(next);
+  });
+}
+
+function richIndentItem() {
+  richMoveItem((li) => {
+    const prev = li.previousElementSibling;
+    if (!prev || prev.tagName !== "LI") return;      // the first item has nothing to sit under
+    let sub = [...prev.children].reverse().find((n) => n.tagName === "UL" || n.tagName === "OL");
+    if (!sub) {
+      sub = document.createElement(li.parentElement.tagName);
+      prev.appendChild(sub);
+    }
+    sub.appendChild(li);
+  });
+}
+
+/* Pasted rich text keeps the formatting markdown can say and nothing else;
+   pasted plain text with several lines is read as markdown. */
+const RICH_PASTE = {
+  ALLOWED_TAGS: ["p", "br", "strong", "b", "em", "i", "u", "s", "del", "strike", "code", "pre",
+    "a", "img", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr",
+    "table", "thead", "tbody", "tr", "th", "td", "sup", "sub", "kbd"],
+  ALLOWED_ATTR: ["href", "src", "alt", "title", "class"],
+};
+el.preview.addEventListener("paste", (ev) => {
+  if (!richOn() || !ev.clipboardData) return;
+  const html = ev.clipboardData.getData("text/html");
+  const plain = ev.clipboardData.getData("text/plain");
+  if (!html && !plain) return;
+  ev.preventDefault();
+  if (html) return richExec("insertHTML", DOMPurify.sanitize(html, RICH_PASTE));
+  if (!/\n/.test(plain.trim())) return richExec("insertText", plain);
+  richExec("insertHTML", DOMPurify.sanitize(marked.parse(plain), RICH_PASTE));
+});
+
+/* Links follow on a click, as they do while reading; the caret can still be
+   put inside one with the arrow keys. A link the browser will not follow from
+   an editable page opens the way any outside link does. */
+el.preview.addEventListener("click", (ev) => {
+  if (!richOn() || ev.defaultPrevented) return;
+  const a = ev.target.closest("a[href]");
+  if (!a || a.dataset.local || (a.getAttribute("href") || "").startsWith("#")) return;
+  ev.preventDefault();
+  window.open(a.href, "_blank", "noopener");
+});
+
+function richUndo(delta) {
+  richCommit();
+  const at = richCaretOffset();
+  historyGo(delta);
+  if (at !== null && el.preview.isContentEditable) {
+    el.preview.focus({preventScroll: true});
+    richPlaceCaret(at);
+  }
+}
+
 function render(text) {
+  rich.units = null;
+  rich.pending = false;
+  clearTimeout(rich.timer);
+  el.preview.removeAttribute("contenteditable");
   const sameDocument = paging.path === state.file?.path;
   const readingAnchor = sameDocument ? paging.anchor : null;
   paging.path = state.file?.path;
@@ -1305,11 +2307,8 @@ function render(text) {
   if (kind === "csv") return renderCSV(text);
   el.preview.className = "prose";
   const fm = splitFrontMatter(text || "");
-  const html = DOMPurify.sanitize((fm.meta !== null ? frontMatterHtml(fm.meta) : "") + marked.parse(fm.body), {
-    ADD_ATTR: ["target", "rel", "align", "start", "colspan", "rowspan"],
-    FORBID_TAGS: ["style", "form", "iframe", "object", "embed"],
-    ALLOW_DATA_ATTR: false,
-  });
+  const html = DOMPurify.sanitize((fm.meta !== null ? frontMatterHtml(fm.meta) : "") + marked.parse(fm.body),
+                                 PREVIEW_SANITIZE);
   if (EMBEDDED) {
     const fragment = document.createElement("template");
     fragment.innerHTML = html;
@@ -1361,6 +2360,7 @@ function render(text) {
   });
   el.preview.querySelectorAll("img[src]").forEach((img) => {
     const src = img.getAttribute("src");
+    img.dataset.mdSrc = src;           // what the markdown says, for rich editing
     if (!src || EXTERNAL.test(src) || src.startsWith("//")) return;
     if (EMBEDDED) {
       const note = document.createElement("span");
@@ -1376,6 +2376,7 @@ function render(text) {
   });
   el.preview.querySelectorAll("a[href]").forEach((a) => {
     const href = a.getAttribute("href");
+    a.dataset.mdHref = href;           // what the markdown says, for rich editing
     if (!href || href.startsWith("#")) return;
     if (EXTERNAL.test(href) || href.startsWith("//")) {
       a.target = "_blank"; a.rel = "noopener noreferrer";
@@ -1438,6 +2439,7 @@ function render(text) {
 
   const words = (text.replace(/`{3}[\s\S]*?`{3}/g, " ").match(/\S+/g) || []).length;
   el.footnote.textContent = state.file ? `${words.toLocaleString()} words` : "";
+  richStamp(text);
 }
 
 /* A markdown table row is one line, so a real list cannot be written inside a
@@ -2150,6 +3152,7 @@ function hideDiskBar() {
    and for trail navigation itself, neither of which is a new visit. */
 async function openFile(path, {keepScroll = false, silent = false, record = true,
                               restore = null} = {}) {
+  richCommit();                    // keystrokes still waiting count as edits
   if (!silent && state.dirty && !confirm("Discard unsaved changes?")) return null;
   /* Where the reader is in the document being left, banked before it is replaced
      so that back and forward return to the paragraph rather than to the top. */
@@ -2211,6 +3214,11 @@ async function openFile(path, {keepScroll = false, silent = false, record = true
   root.dataset.doc = kind;
   state.file = {path: data.path, name: data.name, dir: data.dir, mtime: data.mtime,
                 kind, writable: data.writable !== false};
+  if (richOnlyDocument() && S.mode !== "preview") {
+    S.mode = "preview";
+    root.dataset.mode = "preview";
+    syncEditPreview();
+  }
   state.saved = data.text;
   state.diskSeen = data.mtime;
   /* A local image can change without its Markdown document changing. Bump the
@@ -2295,6 +3303,7 @@ function scheduleAutosave() {
 let saveTail = Promise.resolve();
 
 async function saveFile(options = {}) {
+  richCommit();
   if (!state.file || !state.dirty) return {status: "unchanged"};
   if (state.file.writable === false) {
     const result = {status: "read_only", path: state.file.path};
@@ -2496,6 +3505,7 @@ function restartWatch() {
 
 async function pollOpenFile() {
   if (document.hidden || state.polling || !state.file) return;
+  richCommit();                    // an edit in flight makes the document dirty
   const session = state.documentSession;
   const path = state.file.path;
   const signal = state.documentController?.signal || null;
@@ -2592,8 +3602,13 @@ $("disk-reload").onclick = async () => {
 $("disk-keep").onclick = hideDiskBar;
 
 /* ==========================================================================
-   6a. Pinned folders
+   6a. Pinned folders and files
    ======================================================================== */
+
+/* A pin is {name, path} for a folder, which browses there, or
+   {name, path, type: "file"}, which opens the file. Pins saved before files
+   could be pinned have no type and stay folders. */
+const isFilePin = (p) => p.type === "file";
 
 const FOLDER_SVG =
   '<svg class="fi" viewBox="0 0 16 16"><path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h2.9l1.4 1.7h5.7A1.2 1.2 0 0 1 14.2 6v6a1.2 1.2 0 0 1-1.2 1.2H3A1.2 1.2 0 0 1 1.8 12z"/></svg>';
@@ -2619,20 +3634,25 @@ function drawPinned() {
   el.pinned.innerHTML = "";
   if (!items.length) {
     el.pinned.innerHTML =
-      '<li class="sec-empty">Browse to a folder, then press + to keep it here.</li>';
+      '<li class="sec-empty">Press + to keep the folder you are browsing here, or drag a file or folder in.</li>';
     return;
   }
   items.forEach((p, i) => {
     const li = document.createElement("li");
     li.dataset.index = String(i);
     const b = document.createElement("button");
-    b.className = "row" + (state.root === p.path ? " current" : "");
+    const file = isFilePin(p);
+    b.className = "row" + (!file && state.root === p.path ? " current" : "");
     b.dataset.path = p.path;
-    b.dataset.type = "dir";
+    b.dataset.type = file ? "file" : "dir";
     b.draggable = true;
     b.title = p.path + " — drag to reorder";
-    b.innerHTML = FOLDER_SVG + '<span class="nm"></span>';
+    b.innerHTML = file
+      ? iconFor(p.path) + '<span class="nm"></span><span class="sub"></span>'
+      : FOLDER_SVG + '<span class="nm"></span>';
     b.querySelector(".nm").textContent = p.name;
+    /* the folder it lives in, as recents show it, to tell same-named files apart */
+    if (file) b.querySelector(".sub").textContent = prettyName(p.path.split("/").slice(0, -1).join("/") || "/");
     const x = document.createElement("button");
     x.className = "rowact";
     x.dataset.unpin = p.path;
@@ -2642,13 +3662,21 @@ function drawPinned() {
     li.append(b, x);
     el.pinned.appendChild(li);
   });
+  markActive();
 }
 
-/* ---- drag: reorder pins, or drop a folder from the tree to pin it ------- */
+/* ---- drag: reorder pins, or drop a file or folder from the tree to pin it */
 
 const DIR_MIME = "application/x-reader-dir";
 const FILE_MIME = "application/x-reader-file";
 let dragPinFrom = null;
+
+/* What a drag from the tree would pin: {path, type}, or null. Types can be
+   read during dragover; the path only on drop. */
+const pinDragKind = (ev) => {
+  const types = [...ev.dataTransfer.types];
+  return types.includes(DIR_MIME) ? "dir" : types.includes(FILE_MIME) ? "file" : null;
+};
 
 el.pinned.addEventListener("dragstart", (ev) => {
   const row = ev.target.closest(".row[data-path]");
@@ -2679,9 +3707,10 @@ function pinDropIndex(ev) {
 }
 
 el.pinnedSec.addEventListener("dragover", (ev) => {
-  const external = [...ev.dataTransfer.types].includes(DIR_MIME);
+  const external = pinDragKind(ev);
   if (dragPinFrom === null && !external) return;
   ev.preventDefault();
+  ev.stopPropagation();
   ev.dataTransfer.dropEffect = dragPinFrom !== null ? "move" : "copy";
   clearPinDropMarks();
   if (dragPinFrom !== null) {
@@ -2701,9 +3730,11 @@ el.pinnedSec.addEventListener("dragleave", (ev) => {
   }
 });
 el.pinnedSec.addEventListener("drop", (ev) => {
-  const external = ev.dataTransfer.getData(DIR_MIME);
+  const kind = pinDragKind(ev);
+  const external = kind && ev.dataTransfer.getData(kind === "dir" ? DIR_MIME : FILE_MIME);
   if (dragPinFrom === null && !external) return;
   ev.preventDefault();
+  ev.stopPropagation();
   let idx = pinDropIndex(ev);
   const list = (S.pinned || []).slice();
   if (dragPinFrom !== null) {
@@ -2715,8 +3746,7 @@ el.pinnedSec.addEventListener("drop", (ev) => {
     const path = external;
     if (list.some((q) => q.path === path)) { toast("Already pinned"); }
     else {
-      list.splice(Math.max(0, Math.min(idx, list.length)), 0,
-                  {name: prettyName(path), path});
+      list.splice(Math.max(0, Math.min(idx, list.length)), 0, makePin(path, kind));
       S.pinned = list;
       toast("Pinned " + prettyName(path));
     }
@@ -2728,26 +3758,35 @@ el.pinnedSec.addEventListener("drop", (ev) => {
   drawPinned();
 });
 
-function pinFolder(path, name) {
+function makePin(path, kind, name) {
+  const pin = {name: name || prettyName(path), path};
+  if (kind === "file") pin.type = "file";
+  return pin;
+}
+
+function pinPath(path, kind, name) {
   const list = S.pinned || [];
   if (list.some((p) => p.path === path)) { toast("Already pinned"); return; }
-  list.push({name: name || prettyName(path), path});
+  list.push(makePin(path, kind, name));
   S.pinned = list;
   savePrefs();
   drawPinned();
   toast("Pinned " + (name || prettyName(path)));
 }
 
+function unpinPath(path) {
+  S.pinned = (S.pinned || []).filter((p) => p.path !== path);
+  savePrefs();
+  drawPinned();
+}
+
 el.pinned.addEventListener("click", (ev) => {
   const x = ev.target.closest("[data-unpin]");
-  if (x) {
-    S.pinned = (S.pinned || []).filter((p) => p.path !== x.dataset.unpin);
-    savePrefs();
-    drawPinned();
-    return;
-  }
+  if (x) { unpinPath(x.dataset.unpin); return; }
   const b = ev.target.closest(".row");
-  if (b) setRoot(b.dataset.path);
+  if (!b) return;
+  if (b.dataset.type === "file") openFromPanel(b.dataset.path);
+  else setRoot(b.dataset.path);
 });
 el.pinnedToggle.onclick = () => { S.pinnedOpen = !S.pinnedOpen; savePrefs(); drawPinned(); };
 $("btn-pin").onclick = () => {
@@ -2756,7 +3795,7 @@ $("btn-pin").onclick = () => {
     toast(prettyName(state.root) + " is already pinned — drag any folder here, or use a folder's ⋯ menu");
     return;
   }
-  pinFolder(state.root, prettyName(state.root));
+  pinPath(state.root, "dir");
 };
 
 /* ==========================================================================
@@ -2942,7 +3981,7 @@ function openRowMenu(anchor, path, kind) {
   if (isDir) {
     add(ICONS.folder, "Browse from here", () => setRoot(path));
     add('<svg viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>', "Pin this folder",
-        () => pinFolder(path, prettyName(path)));
+        () => pinPath(path, "dir"));
     sep();
     add(ICONS.pencil, "Rename…", () => openRenamer(path, kind));
     /* no delete for folders — too much can disappear in one click */
@@ -2963,6 +4002,10 @@ function openRowMenu(anchor, path, kind) {
     sep();
     // A link's menu copies the link; a file's, where it lives.
     add(ICONS.copy, "Copy Path", () => copyPath(path));
+    const pinned = (S.pinned || []).some((p) => p.path === path);
+    add('<svg viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>',
+        pinned ? "Unpin this file" : "Pin this file",
+        () => pinned ? unpinPath(path) : pinPath(path, "file"));
     sep();
     add(ICONS.pencil, "Rename…", () => openRenamer(path, kind));
     sep();
@@ -3315,7 +4358,7 @@ async function doRename() {
       : {path: np, name: np.split("/").pop(), dir: np.split("/").slice(0, -1).join("/") || "/"};
   });
   S.pinned = (S.pinned || []).map((pin) =>
-    moved(pin.path) === pin.path ? pin : {name: prettyName(moved(pin.path)), path: moved(pin.path)});
+    moved(pin.path) === pin.path ? pin : {...pin, name: prettyName(moved(pin.path)), path: moved(pin.path)});
   state.expanded = new Set([...state.expanded].map(moved));
 
   if (state.root && moved(state.root) !== state.root) {
@@ -3368,6 +4411,8 @@ async function moveFileToFolder(path, targetDir, {quiet = false, throwOnError = 
       : {path: np, name: np.split("/").pop(),
          dir: np.split("/").slice(0, -1).join("/") || "/"};
   });
+  S.pinned = (S.pinned || []).map((pin) =>
+    pin.path === from ? {...pin, name: prettyName(to), path: to} : pin);
   if (S.lastFile === from) S.lastFile = to;
   state.trail = state.trail.map((entry) => {
     const np = moved(entry.path);
@@ -3386,6 +4431,7 @@ async function moveFileToFolder(path, targetDir, {quiet = false, throwOnError = 
   state.children.clear();
   savePrefs();
   drawRecents();
+  drawPinned();
   await drawTree();
   markActive();
   if (!quiet) toast(`${prettyName(from)} moved to ${prettyName(targetDir)}`);
@@ -3503,7 +4549,7 @@ async function drawTree() {
 
 function markActive() {
   const p = state.file && state.file.path;
-  document.querySelectorAll("#tree .row, #recentlist .row").forEach((r) => {
+  document.querySelectorAll("#tree .row, #recentlist .row, #pinnedlist .row").forEach((r) => {
     r.classList.toggle("active", !!p && r.dataset.path === p && r.dataset.type !== "dir");
   });
 }
@@ -3869,7 +4915,11 @@ function syncPreviewLayout(anchor = paging.anchor) {
     showSpread(paging.page, false);
   } else {
     el.preview.style.removeProperty("--page-offset");
-    el.previewpane.scrollLeft = 0;
+    /* Write only when there is something to undo. In Chromium any write to
+       scrollLeft, even 0 over 0, stops a smooth scroll on the other axis, and
+       this layout pass runs whenever a font, an image or the DOM changes. A
+       section link would then stop short of its heading. */
+    if (el.previewpane.scrollLeft) el.previewpane.scrollLeft = 0;
   }
   el.preview.querySelectorAll("pre,table,.mermaid-diagram").forEach(block => {
     if (active && !block.hasAttribute("tabindex")) {
@@ -3965,7 +5015,9 @@ el.previewpane.addEventListener("scroll", () => {
 });
 el.preview.addEventListener("load", schedulePreviewLayout, true);
 el.preview.addEventListener("focusin", ev => {
-  if (paging.active) revealPreviewTarget(ev.target);
+  /* The page itself takes focus when the reader clicks into it to edit; that
+     is not a target to turn to, or every click would go back to page one. */
+  if (paging.active && ev.target !== el.preview) revealPreviewTarget(ev.target);
 });
 new ResizeObserver(schedulePreviewLayout).observe(el.previewpane);
 new MutationObserver(schedulePreviewLayout).observe(el.preview, {childList: true, subtree: true, characterData: true});
@@ -3997,14 +5049,21 @@ $("preview-layout").querySelectorAll("[data-layout]").forEach(button => {
 const splitShown = () => root.dataset.split === "on";
 const editMode = () => (S.editPreview && !splitShown() ? "split" : "edit");
 
+/* Without the markdown editor, a markdown document has one mode: the page,
+   which is where it is edited. */
+function richOnlyDocument() { return !S.markdownSource && !!state.file && state.file.kind === "md"; }
+
 function setMode(mode) {
   const anchor = paging.anchor || captureReadingAnchor();
   if (state.file && state.file.kind === "pdf" && mode !== "preview") return;
+  if (richOnlyDocument() && mode !== "preview") return;
+  richCommit();                      // the editor is about to show this text
   // Two documents side by side: each is either its preview or its editor.
   if (splitShown() && mode === "split") mode = "edit";
   else if (mode === "split" || mode === "edit") S.editPreview = mode === "split";
   S.mode = mode;
   root.dataset.mode = mode;
+  if (state.file && state.file.kind === "md") richStamp(el.editor.value);
   syncEditPreview();
   findRefresh(); refreshOutline();
   invalidateSyncMaps();
@@ -4282,7 +5341,7 @@ $("btn-reset-pins").onclick = () => {
   S.pinned = defaultPins.slice(0, 3);
   savePrefs();
   drawPinned();
-  toast("Pinned folders restored");
+  toast("Default pins restored");
 };
 $("btn-clear-recents").onclick = () => {
   S.recents = [];
@@ -4458,6 +5517,7 @@ el.preview.addEventListener("change", (ev) => {
   const box = ev.target;
   if (!(box instanceof HTMLInputElement) || box.type !== "checkbox") return;
   if (!box.parentElement || !box.parentElement.classList.contains("task-list-item")) return;
+  richCommit();
   if (toggleTask(box)) return;
   box.checked = !box.checked;
   toast("That task could not be matched to a line in the file.", true);
@@ -4791,6 +5851,11 @@ document.addEventListener("keydown", (ev) => {
 
   /* 5. ⌘B/I/U format a preview or editor selection. Only claimed when there
      is one to format, so the browser keeps these keys the rest of the time. */
+  if ("biu".includes(k) && !ev.altKey && richFocused()) {
+    ev.preventDefault();
+    richFormat(k === "b" ? "bold" : k === "i" ? "italic" : "underline");
+    return;
+  }
   if ("biu".includes(k) && quickEditable() && previewSelection()) {
     ev.preventDefault();
     applyInline(k === "b" ? "bold" : k === "i" ? "italic" : "underline");
@@ -4805,10 +5870,12 @@ document.addEventListener("keydown", (ev) => {
   /* 6. Undo and redo, in any mode -- a quick edit made in the preview is
      undone by the same key as a keystroke in the editor. Left alone while a
      rename box or a settings field has the caret, where undo is the field's. */
-  const ownField = editingText() && document.activeElement !== el.editor;
+  const ownField = editingText() && document.activeElement !== el.editor &&
+                   !el.preview.contains(document.activeElement);
   if ((k === "z" || k === "y") && !ownField && !overlayOpen()) {
     ev.preventDefault();         // our stack owns undo; the native one is stale
-    historyGo(k === "y" || ev.shiftKey ? 1 : -1);
+    if (richFocused()) richUndo(k === "y" || ev.shiftKey ? 1 : -1);
+    else historyGo(k === "y" || ev.shiftKey ? 1 : -1);
     return;
   }
 
@@ -5789,6 +6856,22 @@ function showFmtBar() {
   const r = info.range.getBoundingClientRect();
   if (!r.width && !r.height) return hideFmtBar();
 
+  if (richOn()) {
+    el.fmtbar.dataset.target = "rich";
+    const li = blockOf(info.range) ? blockOf(info.range).closest("li") : null;
+    el.fmtbar.classList.toggle("in-list", !!li);
+    if (li) {
+      /* At the top level, outdent removes the bullet, so it is never greyed out. */
+      const outdent = el.fmtbar.querySelector('[data-fmt="outdent"]');
+      const top = !li.parentElement.closest("li");
+      outdent.disabled = false;
+      outdent.title = top ? "Remove bullet" : "Outdent list item";
+      outdent.setAttribute("aria-label", outdent.title);
+      const ordered = li.parentElement.tagName === "OL";
+      el.fmtbar.querySelector('[data-fmt="ul"]').setAttribute("aria-pressed", String(!ordered));
+      el.fmtbar.querySelector('[data-fmt="ol"]').setAttribute("aria-pressed", String(ordered));
+    }
+  } else {
   el.fmtbar.dataset.target = "preview";
   /* the indent pair appears only inside a list item, and outdent only lights
      up when that item's source line actually carries indentation */
@@ -5798,6 +6881,7 @@ function showFmtBar() {
     const found = listLineOf(li);
     el.fmtbar.querySelector('[data-fmt="outdent"]').disabled =
       !!found.err || !/^(\t| )/.test(found.lines[found.i]);
+  }
   }
 
   el.fmtbar.hidden = false;                       // measure only once visible
@@ -5831,16 +6915,20 @@ el.fmtbar.addEventListener("click", (ev) => {
   if (!b) return;
   const v = b.dataset.fmt;
 
-  if (el.fmtbar.dataset.target === "editor") {
+  if (el.fmtbar.dataset.target === "rich") {
+    richFormat(v);
+    hideFmtBar();
+  } else if (el.fmtbar.dataset.target === "editor") {
     if (v === "body") applyBlockInEditor(0);
     else if (/^h[1-6]$/.test(v)) applyBlockInEditor(Number(v.slice(1)));
     else if (v === "blockquote") applyBlockquoteInEditor();
-    else if (v === "indent" || v === "outdent") return;  // not in editor
+    else if (["indent", "outdent", "ul", "ol"].includes(v)) return;  // not in editor
     else applyInlineInEditor(v);
   } else {
     if (v === "body") applyBlock(0);
     else if (/^h[1-6]$/.test(v)) applyBlock(Number(v.slice(1)));
     else if (v === "blockquote") applyBlockquote();
+    else if (v === "ul" || v === "ol") return;   // rich editing only
     else if (v === "indent") applyIndent(1);
     else if (v === "outdent") applyIndent(-1);
     else applyInline(v);
