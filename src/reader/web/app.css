@@ -1435,3 +1435,14 @@ html:not([data-host]) #main{container:reader-pane / inline-size}
 }
 
 .set-font-note{font-size:.8125rem;line-height:1.5;color:var(--text-2);margin:1rem 0}
+
+/* Rich editing: a markdown document is edited on the page. Without the
+   markdown source editor there is nothing to switch to. */
+html[data-mdsource=off][data-doc=md] .view-controls > .segmented[aria-label="View mode"]{display:none}
+#preview[contenteditable=true]{outline:none;caret-color:var(--accent);cursor:text}
+#preview[contenteditable=true] [contenteditable=false]{cursor:default}
+#preview[contenteditable=true] a[href]{cursor:pointer}
+#preview[contenteditable=true]:not(:has(> :not(.md-blank-lines)))::before{
+  content:"Start writing…";color:var(--text-3);pointer-events:none}
+#fmtbar:not([data-target=rich]) .fmt-rich{display:none}
+#fmtbar .fmt-rich[aria-pressed=true]{color:var(--accent)}
