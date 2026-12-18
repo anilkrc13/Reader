@@ -5,6 +5,13 @@
 - A link to a section of a long document now always reaches its heading.
   Before, it could stop short if a font, image or page change arrived mid-scroll.
 
+- Markdown documents are now edited right on the rendered page, with
+  formatting shown as you type. Only the blocks you change are rewritten as
+  Markdown; everything else keeps its exact bytes. Code blocks, diagrams,
+  tables, raw HTML and front matter stay locked on the page. The raw markdown
+  editor and its Preview/Edit switch are now off by default, behind
+  *Settings → Editor → Markdown source editor*.
+
 - Task checkboxes align with wrapped text in lists with paragraphs. Bullet
   and number markers remain visible. Local controls also work for those lists.
 
