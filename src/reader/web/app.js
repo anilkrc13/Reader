@@ -1550,8 +1550,44 @@ function richCommit() {
   setDirty(dirty);
   historyNoteTyping();
   if (dirty) scheduleAutosave();
-  if (richStamp(out, true)) richAfterChange(out);
+  if (richStamp(out, true) && richSameShape(out)) richAfterChange(out);
   else richRerender(out);
+}
+
+/* The block structure of a page: which blocks sit inside which lists, quotes
+   and items. Inline formatting is left out, so a page and a fresh render of
+   its own source compare equal unless a block is somewhere the file does not
+   put it. */
+const RICH_SHAPE_TAGS = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL", "LI",
+  "BLOCKQUOTE", "PRE", "TABLE", "HR"]);
+function richShape(root) {
+  const out = [];
+  const walk = (node, depth) => {
+    for (const child of node.children) {
+      if (child.classList.contains(BLANK_LINE_CLASS) || child.classList.contains("fold-toggle")) continue;
+      if (child.parentElement === el.preview && richBlankBlock(child)) continue;
+      let tag = child.tagName;
+      if (tag === "DIV" && child.classList.contains("mermaid-diagram")) tag = "PRE";
+      else if (tag === "DIV" && ![...child.children].some((c) => RICH_SHAPE_TAGS.has(c.tagName))) tag = "P";
+      if (RICH_SHAPE_TAGS.has(tag)) out.push(depth + tag);
+      if (tag !== "PRE" && tag !== "TABLE") walk(child, RICH_SHAPE_TAGS.has(tag) ? depth + 1 : depth);
+    }
+  };
+  walk(root, 0);
+  return out.join(" ");
+}
+
+/* Whether the page still shows what `text` renders to. When it does not (an
+   edit left a heading inside a list item the file no longer has, say), the
+   page is rendered again from the file, so the two never disagree. */
+function richSameShape(text) {
+  const fm = splitFrontMatter(text);
+  const t = document.createElement("template");
+  t.innerHTML = DOMPurify.sanitize((fm.meta !== null ? frontMatterHtml(fm.meta) : "") + marked.parse(fm.body),
+                                   PREVIEW_SANITIZE);
+  const holder = document.createElement("div");
+  holder.append(t.content);
+  return richShape(holder) === richShape(el.preview);
 }
 
 /* What a matched edit still owes the rest of the page: heading ids and folds,
@@ -1906,8 +1942,8 @@ function richFormat(kind) {
         sel.anchorNode.parentElement.closest("blockquote");
       return quote ? richExec("outdent") : richExec("formatBlock", "<blockquote>");
     }
-    case "indent": return richExec("indent");
-    case "outdent": return richExec("outdent");
+    case "indent": return richIndentItem();
+    case "outdent": return richOutdentItem();
     default:
       if (/^h[1-6]$/.test(kind)) return richExec("formatBlock", "<" + kind + ">");
   }
@@ -1988,7 +2024,9 @@ el.preview.addEventListener("input", (ev) => {
 });
 
 el.preview.addEventListener("focusout", (ev) => {
-  if (!el.preview.contains(ev.relatedTarget)) richCommit();
+  if (el.preview.contains(ev.relatedTarget)) return;
+  if (rich.pending) richCommit();
+  else if (richOn() && !richSameShape(el.editor.value)) richRerender(el.editor.value);
 });
 
 el.preview.addEventListener("focusin", () => {
@@ -1997,14 +2035,113 @@ el.preview.addEventListener("focusin", () => {
   richPlaceCaret(0);
 });
 
+/* The list item holding the caret, or null. */
+function richCaretItem() {
+  const sel = window.getSelection();
+  const node = sel && sel.anchorNode;
+  if (!node) return null;
+  const li = (node.nodeType === 1 ? node : node.parentElement).closest("li");
+  return li && el.preview.contains(li) ? li : null;
+}
+
+/* Backspace at the very start of a list item takes its bullet away, as in any
+   word processor: a nested item moves up a level, and a top-level one becomes
+   a plain line. The browser alone does nothing there when the item opens with
+   a heading or a locked control such as a fold caret. */
+el.preview.addEventListener("keydown", (ev) => {
+  if (!richOn() || ev.key !== "Backspace" || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed) return;
+  const li = richCaretItem();
+  if (!li) return;
+  const before = document.createRange();
+  before.setStart(li, 0);
+  before.setEnd(sel.anchorNode, sel.anchorOffset);
+  if (before.toString().replace(/[\u200b\s]/g, "")) return;
+  /* Only the item's own first line: the start of a sub-list inside it is the
+     sub-list's business. */
+  if (before.cloneContents().querySelector("ul,ol")) return;
+  ev.preventDefault();
+  richOutdentItem();
+});
+
 el.preview.addEventListener("keydown", (ev) => {
   if (!richOn() || ev.key !== "Tab" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
   const sel = window.getSelection();
   const li = sel && sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement).closest("li");
   if (!li || !el.preview.contains(li)) return;
   ev.preventDefault();
-  richExec(ev.shiftKey ? "outdent" : "indent");
+  if (ev.shiftKey) richOutdentItem(); else richIndentItem();
 });
+
+/* Moving list items is done here rather than by the browser's indent and
+   outdent commands: those differ between WebKit and Chrome, can wrap a heading
+   next to a list into a quote, and leave an outdented sub-item as a loose line
+   inside its parent. A nested item moves up one level, keeping the items
+   after it as its own sub-items. A top-level item leaves the list and becomes
+   a plain line, splitting the list around it. */
+function richMoveItem(change) {
+  const li = richCaretItem();
+  if (!li) return;
+  const at = richCaretOffset();
+  const top = richTop(li);
+  if (top) top.dataset.rd = "1";
+  change(li);
+  el.preview.querySelectorAll(":scope > :not([data-rb])").forEach((n) => { n.dataset.rd = "1"; });
+  hideFmtBar();
+  if (at !== null) richPlaceCaret(at);
+  rich.pending = true;
+  richSchedule();
+}
+
+function richOutdentItem() {
+  richMoveItem((li) => {
+    const list = li.parentElement;
+    const parentItem = list.parentElement.closest("li");
+    const after = [];
+    for (let n = li.nextElementSibling; n; n = n.nextElementSibling) after.push(n);
+    if (after.length) {
+      const rest = document.createElement(list.tagName);
+      after.forEach((n) => rest.appendChild(n));
+      li.appendChild(rest);
+    }
+    if (parentItem && list.parentElement === parentItem) {
+      parentItem.after(li);
+    } else {
+      /* Leave the list: the item's own blocks, or its words as a paragraph. */
+      const tail = document.createElement(list.tagName);
+      for (let n = li.nextElementSibling; n; n = li.nextElementSibling) tail.appendChild(n);
+      const box = li.querySelector(":scope > input[type=checkbox]");
+      if (box) box.remove();
+      const blocks = [];
+      let para = null;
+      for (const n of [...li.childNodes]) {
+        const block = n.nodeType === 1 && RICH_BLOCK_TAGS.has(n.tagName);
+        if (block) { para = null; blocks.push(n); continue; }
+        if (n.nodeType === 3 && !n.data.trim() && !para) continue;
+        if (!para) { para = document.createElement("p"); blocks.push(para); }
+        para.appendChild(n);
+      }
+      if (!blocks.length) blocks.push(Object.assign(document.createElement("p"), {innerHTML: "<br>"}));
+      list.after(...blocks, ...(tail.children.length ? [tail] : []));
+      li.remove();
+    }
+    if (!list.children.length) list.remove();
+  });
+}
+
+function richIndentItem() {
+  richMoveItem((li) => {
+    const prev = li.previousElementSibling;
+    if (!prev || prev.tagName !== "LI") return;      // the first item has nothing to sit under
+    let sub = [...prev.children].reverse().find((n) => n.tagName === "UL" || n.tagName === "OL");
+    if (!sub) {
+      sub = document.createElement(li.parentElement.tagName);
+      prev.appendChild(sub);
+    }
+    sub.appendChild(li);
+  });
+}
 
 /* Pasted rich text keeps the formatting markdown can say and nothing else;
    pasted plain text with several lines is read as markdown. */
@@ -6625,7 +6762,14 @@ function showFmtBar() {
     el.fmtbar.dataset.target = "rich";
     const li = blockOf(info.range) ? blockOf(info.range).closest("li") : null;
     el.fmtbar.classList.toggle("in-list", !!li);
-    if (li) el.fmtbar.querySelector('[data-fmt="outdent"]').disabled = !li.parentElement.closest("li");
+    if (li) {
+      /* At the top level, outdent removes the bullet, so it is never greyed out. */
+      const outdent = el.fmtbar.querySelector('[data-fmt="outdent"]');
+      const top = !li.parentElement.closest("li");
+      outdent.disabled = false;
+      outdent.title = top ? "Remove bullet" : "Outdent list item";
+      outdent.setAttribute("aria-label", outdent.title);
+    }
   } else {
   el.fmtbar.dataset.target = "preview";
   /* the indent pair appears only inside a list item, and outdent only lights

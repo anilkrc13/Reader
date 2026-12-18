@@ -146,6 +146,10 @@ test.beforeEach(async ({context, page}) => {
   await fs.writeFile(path.join(workspace, "doc.md"), DOC, "utf8");
   await fs.writeFile(path.join(workspace, "corpus.md"), CORPUS, "utf8");
   await fs.writeFile(path.join(workspace, "empty.md"), "", "utf8");
+  await fs.writeFile(path.join(workspace, "title.md"),
+    "- X & Y Calibration\n\n- In Settings, choose a camera.\n- Capture a picture.\n", "utf8");
+  await fs.writeFile(path.join(workspace, "bullets.md"),
+    "Intro.\n\n- # X & Y Calibration\n- Plain item\n  - Nested item\n\nEnd.\n", "utf8");
   await context.addInitScript(() => {
     const tools = Object.create(null);
     Object.defineProperty(window, "__readerWebMCPTools", {value: tools});
@@ -166,6 +170,22 @@ async function open(page, name) {
 }
 
 const source = (page) => page.evaluate(() => document.getElementById("editor").value);
+
+/* Put the caret at the start of the first element matching `selector`. */
+async function caretAtStart(page, selector) {
+  await page.evaluate((sel) => {
+    const node = document.querySelector(sel);
+    document.getElementById("preview").focus();
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const text = walker.nextNode();
+    const r = document.createRange();
+    r.setStart(text, 0);
+    r.collapse(true);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  }, selector);
+}
 
 /* Put the caret at the end of the first element matching `selector`. */
 async function caretAtEnd(page, selector) {
@@ -294,4 +314,66 @@ test("the markdown source editor comes back as a setting", async ({page}) => {
   expect(await page.locator("#editor").inputValue()).toBe(DOC);
   await setting();
   await expect(page.locator("#preview")).toHaveAttribute("contenteditable", "true");
+});
+
+test("Backspace at the start of a bullet removes the bullet, one level at a time", async ({page}) => {
+  await open(page, "bullets.md");
+  // A nested item moves up a level first.
+  await caretAtStart(page, "#preview li li");
+  await page.keyboard.press("Backspace");
+  await commit(page);
+  expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n- Plain item\n- Nested item\n\nEnd.\n");
+  // A top-level item becomes a plain line, keeping its own formatting.
+  await caretAtStart(page, "#preview li h1");
+  await page.keyboard.press("Backspace");
+  await commit(page);
+  expect(await source(page)).toBe("Intro.\n\n# X & Y Calibration\n\n- Plain item\n- Nested item\n\nEnd.\n");
+});
+
+test("the selection bar's outdent removes a top-level bullet", async ({page}) => {
+  await open(page, "bullets.md");
+  await page.evaluate(() => {
+    const li = [...document.querySelectorAll("#preview li")][1];
+    document.getElementById("preview").focus();
+    const r = document.createRange();
+    r.selectNodeContents(li.firstChild);
+    getSelection().removeAllRanges();
+    getSelection().addRange(r);
+  });
+  const outdent = page.locator('#fmtbar [data-fmt="outdent"]');
+  await expect(outdent).toBeEnabled();
+  await outdent.click();
+  await commit(page);
+  expect(await source(page)).toContain("- # X & Y Calibration\n\nPlain item\n\n- Nested item");
+});
+
+test("a bullet turned into a heading leaves the list on the page as in the file", async ({page}) => {
+  await open(page, "title.md");
+  await caretAtStart(page, "#preview li");
+  await page.keyboard.press("Backspace");
+  await page.evaluate(() => {
+    const p = document.querySelector("#preview > p");
+    const r = document.createRange();
+    r.selectNodeContents(p);
+    getSelection().removeAllRanges();
+    getSelection().addRange(r);
+  });
+  await page.locator('#fmtbar [data-fmt="h1"]').click();
+  await commit(page);
+  // The list was loose (a blank line between items), so it stays loose.
+  expect(await source(page)).toBe("# X & Y Calibration\n\n- In Settings, choose a camera.\n\n- Capture a picture.\n");
+  await expect(page.locator("#preview li h1")).toHaveCount(0);
+  await expect(page.locator("#preview > h1")).toHaveClass(/doc-heading/);
+});
+
+test("Tab only moves list items, never a heading beside a list", async ({page}) => {
+  await open(page, "bullets.md");
+  await caretAtStart(page, "#preview > p");
+  await page.keyboard.press("Tab");
+  await commit(page);
+  expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n- Plain item\n  - Nested item\n\nEnd.\n");
+  await caretAtStart(page, "#preview li:nth-child(2)");
+  await page.keyboard.press("Tab");
+  await commit(page);
+  expect(await source(page)).toBe("Intro.\n\n- # X & Y Calibration\n  - Plain item\n    - Nested item\n\nEnd.\n");
 });
