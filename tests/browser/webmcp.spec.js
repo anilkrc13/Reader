@@ -909,6 +909,24 @@ test("opens a link into another document at the section it names", async ({page}
   await expect(page.locator("#previewpane h4", {hasText: "S1 section"})).toBeInViewport();
 });
 
+// A font finishing loading re-lays out the preview. If that lands while a
+// section jump is still scrolling, the jump must still reach its heading.
+// Chromium stops a smooth scroll on any scrollLeft write, even 0 over 0.
+test("reaches a section even when the preview re-lays out mid-scroll", async ({page}) => {
+  const target = path.join(workspace, "sections-relayout.md");
+  const filler = Array.from({length: 120}, (_, i) => `Filler paragraph ${i}.`).join("\n\n");
+  await fs.writeFile(target, `# Top\n\n${filler}\n\n<a id="case-s1"></a>\n#### S1 section\n\nBody.\n`);
+  await open(page, target);
+  const heading = page.locator("#previewpane h4", {hasText: "S1 section"});
+  await expect(heading).not.toBeInViewport();
+  await page.evaluate(async () => {
+    window.reader.jumpTo("case-s1");
+    await new Promise((done) => requestAnimationFrame(done));
+    document.fonts.dispatchEvent(new Event("loadingdone"));
+  });
+  await expect(heading).toBeInViewport();
+});
+
 test("keeps a link's section when it opens to the side, in a new tab or window, or from the app's menu", async ({page, context}) => {
   await page.setViewportSize({width: 1440, height: 900});
   const target = path.join(workspace, "sections-beside.md");

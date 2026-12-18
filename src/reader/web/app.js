@@ -3869,7 +3869,11 @@ function syncPreviewLayout(anchor = paging.anchor) {
     showSpread(paging.page, false);
   } else {
     el.preview.style.removeProperty("--page-offset");
-    el.previewpane.scrollLeft = 0;
+    /* Write only when there is something to undo. In Chromium any write to
+       scrollLeft, even 0 over 0, stops a smooth scroll on the other axis, and
+       this layout pass runs whenever a font, an image or the DOM changes. A
+       section link would then stop short of its heading. */
+    if (el.previewpane.scrollLeft) el.previewpane.scrollLeft = 0;
   }
   el.preview.querySelectorAll("pre,table,.mermaid-diagram").forEach(block => {
     if (active && !block.hasAttribute("tabindex")) {
