@@ -276,8 +276,10 @@ html[data-recents=off] #recents{display:none}
 .rowline:hover > .row,li:hover > .row,
 .rowline:focus-within > .row,li:focus-within > .row{padding-right:2.0625rem}
 /* on the highlighted row the action sits on the accent, so drop the chrome */
-.rowline:has(.row.active) > .rowact{background:transparent;border-color:transparent;color:var(--accent-on)}
-.rowline:has(.row.active) > .rowact:hover{background:var(--danger);border-color:var(--danger);color:#fff}
+.rowline:has(.row.active) > .rowact,
+#pinnedlist li:has(.row.active) > .rowact{background:transparent;border-color:transparent;color:var(--accent-on)}
+.rowline:has(.row.active) > .rowact:hover,
+#pinnedlist li:has(.row.active) > .rowact:hover{background:var(--danger);border-color:var(--danger);color:#fff}
 
 /* where-you-are header — the Finder pattern: a name, not a path */
 .loc{display:flex;align-items:center;gap:.375rem;margin:.625rem .75rem .5rem}
